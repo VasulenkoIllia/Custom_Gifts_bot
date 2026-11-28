@@ -377,6 +377,7 @@ Pipeline забезпечує максимальну якість на всіх 
 - Якщо впав CRM:
   - job retry
   - alert у технічний чат
+  - `401 Unauthenticated` (ключ KeyCRM перевипущено): retry немає, замовлення йдуть у DLQ; ротація токена і повтор з DLQ за [RUNBOOK 4.2.2](RUNBOOK.md#422-ротація-keycrm_token-і-повтор-замовлень-з-dlq)
 - Якщо впав Telegram:
   - retry
   - при вичерпанні retry -> DLQ + alert

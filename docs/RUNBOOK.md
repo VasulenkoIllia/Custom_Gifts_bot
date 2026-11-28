@@ -358,9 +358,9 @@ curl -X POST "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook" \
 
 Дії:
 1. Відкрити останній запис у DLQ.
-2. Визначити `failureKind` (`pdf_generation` або `telegram_delivery`).
+2. Визначити `failureKind` (`pdf_generation` або `telegram_delivery`). Якщо `failureKind` порожній, а `error` починається з `CRM request failed (401)`, діяти за 4.2.2.
 3. Виправити причину.
-4. Повторно відправити замовлення (через CRM повторний статус/webhook).
+4. Повторно відправити замовлення: через CRM (персонал повертає статус `20`) або синтетичним webhook без зміни статусу в CRM, див. 4.2.2.
 
 ### 4.2.1 Як зараз працює retry
 Принцип простий:
@@ -383,6 +383,207 @@ Retry немає для:
 - немає тексту engraving/sticker;
 - source PDF URL повертає `403/404`.
 
+### 4.2.2 Ротація KEYCRM_TOKEN і повтор замовлень з DLQ
+Коли застосовувати: ключ API KeyCRM перевипустили або відкликали, і замовлення падають у DLQ з `401`.
+Ротацію токена (кроки 1-7) виконано на проді 28.11.2026. Повтор того самого payload того дня робили inline-скриптом (див. примітку після кроку 10); команди кроків 8-10 звірено з кодом, SQL кроку 8 перевірено на локальній БД зі схемою з `migrations/`. Замовлення, які персонал уже перевів у «Друк», воркер пропустив, як і очікується.
+
+Ознаки:
+- receiver приймає webhook: у логах є `keycrm_webhook_intake` з `"enqueued":1`;
+- одразу після цього воркер пише `queue_dead_letter_recorded` з `"errorType":"CrmApiError"`, `"failureKind":null` і `error`, що починається з `CRM request failed (401)` (28.11.2026 було `CRM request failed (401): Unauthenticated`; хвіст береться з тіла відповіді KeyCRM);
+- в ops-чат приходить `[CRITICAL]` `Job moved to DLQ`;
+- статус у CRM не змінюється і лишається `20`: для порожнього `failureKind` DLQ-обробник статус не чіпає;
+- retry немає: CRM-клієнт повторює лише `408/429/5xx`, тому `401` іде в DLQ з першої спроби;
+- реакції в Telegram теж не переводять замовлення в `22`, бо reaction-worker ходить у CRM тим самим токеном.
+
+Не плутати з невалідним `KEYCRM_WEBHOOK_SECRET`: тоді receiver відповідає KeyCRM `401 Invalid KeyCRM webhook secret.` без жодного рядка в логах, `keycrm_webhook_intake` немає, у логах просто тиша.
+
+Швидка перевірка сценарію:
+
+```bash
+cd <APP_DIR> && docker compose -f docker-compose.prod.yml --env-file .env.production logs --since 24h order-worker | grep '"event":"queue_dead_letter_recorded"' | grep -c 'CRM request failed (401)'
+```
+
+Число більше `0` означає цей сценарій.
+
+Перед початком:
+- `<APP_DIR>`: директорія проєкту на сервері, де лежать `docker-compose.prod.yml` і `.env.production`;
+- команди виконувати по одній і звіряти вивід з очікуванням; кроки 1-4 виконувати в одній shell-сесії, бо новий ключ лежить у змінній сесії;
+- до кроку 6 записати час першого `401` (з логів або ops-чату): `--force-recreate` видаляє старі контейнери разом з їхніми логами, а час потрібен у кроці 8;
+- новий ключ видає власник акаунта KeyCRM; у логи, чат і документи ключ не копіювати.
+
+Що перестворюємо і що ні:
+- `order-worker` і `reaction-worker` ходять у KeyCRM, їх треба перестворити: `env_file` читається лише при створенні контейнера, `docker compose restart` новий токен не підхопить;
+- `receiver` у KeyCRM не ходить (лише приймає webhook і пише в чергу), тому його не чіпаємо і не втрачаємо webhook під час ротації;
+- наслідок: у контейнері `receiver` лишається старий токен до наступного деплою, тому ops-скрипти, які викликають KeyCRM (`test:orders:snapshot`, `test:orders:set-status`, `test:orders:restore`), до того часу запускати через `exec order-worker`, а не `exec receiver`. `test:order:trigger` у CRM не ходить, його запускати з `receiver`.
+
+Кроки ротації:
+1. Ввести новий ключ у змінну сесії (значення не виводиться і не потрапляє в history):
+
+```bash
+read -rs NEW_KEYCRM_TOKEN && export NEW_KEYCRM_TOKEN && echo "len=${#NEW_KEYCRM_TOKEN}"
+```
+
+Очікування: `len=` більше `0`. Довжину запам'ятати для кроків 5 і 7.
+
+2. Перевірити новий ключ до заміни. Вивід лише HTTP-код; заголовок з токеном іде в curl через stdin, а не в аргументах процесу. `<ORDER_ID>`: будь-яке замовлення з DLQ.
+
+```bash
+cd <APP_DIR> && KEYCRM_API_BASE_URL="$(grep -m1 '^KEYCRM_API_BASE=' .env.production | cut -d= -f2-)" && printf 'Authorization: Bearer %s\n' "$NEW_KEYCRM_TOKEN" | curl -sS -o /dev/null -w 'http=%{http_code}\n' -H @- "${KEYCRM_API_BASE_URL%/}/order/<ORDER_ID>"
+```
+
+Очікування: `http=200`. `401` означає, що ключ скопійовано не повністю або він ще не активний: далі не йти, повторити крок 1.
+
+3. Зробити бекап `.env.production` з тими ж правами:
+
+```bash
+cd <APP_DIR> && cp -p .env.production ".env.production.bak-$(date +%Y%m%d-%H%M%S)" && ls -l .env.production .env.production.bak-*
+```
+
+Очікування: поруч з'явився `.env.production.bak-<YYYYMMDD-HHMMSS>` того ж розміру і з тими ж правами. Його ім'я далі `<BACKUP_FILE>`, воно потрібне для відкату. Файл покривається `.gitignore` (`.env.*`).
+
+4. Замінити рядок `KEYCRM_TOKEN=`. awk бере значення з оточення, тому воно не з'являється ні у виводі, ні в аргументах; інші рядки файлу, власник і права не змінюються.
+
+```bash
+cd <APP_DIR> && [ -n "$NEW_KEYCRM_TOKEN" ] && (umask 077 && awk 'BEGIN { t = ENVIRON["NEW_KEYCRM_TOKEN"] } /^KEYCRM_TOKEN=/ { print "KEYCRM_TOKEN=" t; n++; next } { print } END { exit (n == 1 ? 0 : 1) }' .env.production > .env.production.tmp) && cat .env.production.tmp > .env.production && rm -f .env.production.tmp && unset NEW_KEYCRM_TOKEN && echo replaced
+```
+
+Очікування: `replaced`, змінну з ключем прибрано. `umask 077` потрібен, бо в тимчасовому файлі всі секрети. Якщо `replaced` немає, `.env.production` не змінено (рядка `KEYCRM_TOKEN=` немає або їх кілька): видалити `.env.production.tmp` і розібратися з файлом вручну.
+
+5. Перевірити файл без виводу значень:
+
+```bash
+cd <APP_DIR> && grep -c '^KEYCRM_TOKEN=' .env.production && awk '/^KEYCRM_TOKEN=/ { print "len=" length(substr($0, 14)) }' .env.production && [ "$(grep -v '^KEYCRM_TOKEN=' <BACKUP_FILE>)" = "$(grep -v '^KEYCRM_TOKEN=' .env.production)" ] && echo others_unchanged
+```
+
+Очікування: `1`, `len=` як у кроці 1, `others_unchanged` (усі інші рядки збігаються з бекапом; значення порівнюються в shell і не виводяться).
+
+6. Подивитися поточну кількість воркерів і перестворити їх з новим env:
+
+```bash
+cd <APP_DIR> && docker compose -f docker-compose.prod.yml --env-file .env.production ps order-worker reaction-worker
+```
+
+```bash
+cd <APP_DIR> && docker compose -f docker-compose.prod.yml --env-file .env.production up -d --no-build --no-deps --force-recreate --scale order-worker=4 order-worker reaction-worker
+```
+
+Примітки:
+- `--scale order-worker=4` обов'язковий: у `docker-compose.prod.yml` кількість реплік не задана, і без прапорця compose лишить один `order-worker`. `4` відповідає проду на 28.11.2026; якщо `ps` показав інше число, підставити його;
+- `--force-recreate` потрібен, щоб контейнери перечитали `.env.production`;
+- `--no-build` бере вже зібраний образ `custom-gifts-bot:prod`, код не змінюється;
+- `--no-deps` не чіпає `postgres` і `receiver`;
+- задачу, яка саме оброблялась, перестворення перерве; вона повернеться в роботу, коли спливе lease (до `QUEUE_JOB_TIMEOUT_MS`, типово 10 хв). Під час інциденту таких задач зазвичай немає, бо все падає на першому запиті в CRM.
+
+7. Перевірити воркери і прибрати змінну:
+
+```bash
+cd <APP_DIR> && docker compose -f docker-compose.prod.yml --env-file .env.production ps order-worker reaction-worker && docker compose -f docker-compose.prod.yml --env-file .env.production exec -T reaction-worker sh -c 'echo "len=${#KEYCRM_TOKEN}"'
+```
+
+Очікування: 4 контейнери `order-worker` і 1 `reaction-worker` у стані `running`, `len=` як у кроці 1.
+
+Через кілька хвилин переконатися, що нових `401` немає:
+
+```bash
+cd <APP_DIR> && docker compose -f docker-compose.prod.yml --env-file .env.production logs --since 10m order-worker reaction-worker | grep -c 'CRM request failed (401)'
+```
+
+Очікування: `0`.
+
+Повтор замовлень з DLQ (персоналу не треба перекидати статуси в CRM):
+Повтор робити лише після кроку 7, інакше повторені задачі знову впадуть у DLQ з `401`.
+
+8. Скласти список замовлень для повтору (read-only). `<INCIDENT_START>`: час першого `401`, записаний до кроку 6, формат `YYYY-MM-DD HH:MM:SS+ZZ`. Якщо час не записано, взяти момент з запасом: зайві старі записи безпечні, бо воркер пропустить замовлення не в `20`, а вже доставлені відсіє `sent_after_dlq`.
+
+```bash
+cd <APP_DIR> && docker compose -f docker-compose.prod.yml --env-file .env.production exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' <<'SQL'
+BEGIN TRANSACTION READ ONLY;
+WITH dlq AS (
+  SELECT payload->>'orderId' AS order_id, MAX(recorded_at) AS last_dlq_at
+  FROM dead_letters
+  WHERE queue = 'order_intake'
+    AND error LIKE 'CRM request failed (401)%'
+    AND recorded_at >= '<INCIDENT_START>'
+  GROUP BY 1
+)
+SELECT
+  d.order_id,
+  d.last_dlq_at,
+  EXISTS (
+    SELECT 1 FROM telegram_message_map tm
+    WHERE tm.order_id = d.order_id AND tm.created_at > d.last_dlq_at
+  ) AS sent_after_dlq,
+  EXISTS (
+    SELECT 1 FROM queue_jobs qj
+    WHERE qj.queue_name = 'order_intake'
+      AND qj.job_key = 'order:' || d.order_id
+      AND qj.status IN ('queued', 'running')
+  ) AS in_queue
+FROM dlq d
+ORDER BY d.last_dlq_at;
+ROLLBACK;
+SQL
+```
+
+Очікування: по рядку на замовлення. Повторювати лише рядки з `sent_after_dlq = f` і `in_queue = f`: перші вже отримали комплект після DLQ (наприклад, персонал перекинув статус за 4.2), другі вже в черзі.
+
+9. Пробний повтор одного замовлення:
+
+```bash
+cd <APP_DIR> && docker compose -f docker-compose.prod.yml --env-file .env.production exec -T receiver npm run --silent test:order:trigger -- --order-id=<ORDER_ID> --app-base-url=http://127.0.0.1:3000 </dev/null
+```
+
+Очікування: `status=200` і в тілі відповіді `"enqueued":1`. Потім перевірити обробку:
+
+```bash
+cd <APP_DIR> && docker compose -f docker-compose.prod.yml --env-file .env.production logs --since 15m order-worker | grep '"orderId":"<ORDER_ID>"' | grep -o '"event":"[a-z_]*"'
+```
+
+Очікування: `order_intake_processed`, `order_pdf_pipeline_completed`, `order_telegram_delivery_completed`, а комплект з'являється в `ОБРОБКА`. Інші можливі результати:
+- `order_intake_skipped_by_order_status`: замовлення вже не в `20`, нічого не надіслано, це нормально;
+- `order_intake_missing_file_detected`: у замовленні бракує файлу або тексту, воркер штатно перевів його в «Без файлу» (`40`), далі за 4.1.
+
+10. Повтор решти списку з кроку 8:
+
+```bash
+cd <APP_DIR> && for id in <ORDER_ID_1> <ORDER_ID_2> <ORDER_ID_N>; do echo "order=$id"; docker compose -f docker-compose.prod.yml --env-file .env.production exec -T receiver npm run --silent test:order:trigger -- --order-id="$id" --app-base-url=http://127.0.0.1:3000 </dev/null | grep -o -E '^status=[0-9]+|"(enqueued|queueDeduplicated|idempotentDuplicates)":[0-9]+'; done
+```
+
+Очікування на кожне замовлення: `status=200` і `"enqueued":1`.
+- `"queueDeduplicated":1`: замовлення вже в черзі, друга задача не створена;
+- `status=503`: найчастіше черга повна (`queue_overflow`, ліміт `ORDER_QUEUE_MAX_SIZE`, типово `200`), повторити ці замовлення пізніше; причину видно в полі `errors`, якщо запустити команду з кроку 9 без фільтра.
+
+Підсумок за останню годину:
+
+```bash
+cd <APP_DIR> && docker compose -f docker-compose.prod.yml --env-file .env.production logs --since 1h order-worker | grep -o -E '"event":"(order_telegram_delivery_completed|order_intake_skipped_by_order_status|order_intake_missing_file_detected|queue_dead_letter_recorded)"' | sort | uniq -c
+```
+
+Очікування: сума `order_telegram_delivery_completed`, `order_intake_skipped_by_order_status` і `order_intake_missing_file_detected` дорівнює кількості повторених (з поправкою на звичайні замовлення за годину), нових `queue_dead_letter_recorded` немає.
+
+28.11.2026 той самий запит слали inline-скриптом `node -` у контейнері `receiver` (POST на `/webhook/keycrm`, заголовок `x-keycrm-webhook-secret` з env контейнера, унікальний `status_changed_at`). `test:order:trigger` робить те саме штатно: секрет бере з конфігу і в консоль його не виводить.
+
+Чому повтор безпечний:
+1. Новий idempotency key. Ключ рахується як sha1 від `event`, `orderId`, `status_id`, `status_changed_at` або `updated_at`, `source_uuid` (`src/modules/webhook/keycrm-webhook-payload.ts`). `test:order:trigger` ставить `updated_at` = поточний час і унікальний `source_uuid` (`manual-trigger-<ORDER_ID>-<uuid>`), тому ключ щоразу новий і запит не відкидається як `idempotentDuplicates`. Ключ оригінального webhook лишається в `idempotency_keys`, тому повторна відправка того самого payload, який слав KeyCRM, нічого не дасть.
+2. Черга дедупить лише живі задачі. `job_key = order:<ORDER_ID>` унікальний тільки серед `queued` і `running` (`src/modules/queue/db-queue.service.ts`). Задача в DLQ має статус `dead_letter` і нову не блокує; якщо замовлення вже в черзі, відповідь буде `"queueDeduplicated":1`, другої задачі не буде.
+3. Воркер двічі перевіряє статус «Матеріали» (`src/workers/order-intake-worker.ts`): спершу `status_id` з webhook, потім актуальний статус з CRM. Якщо персонал уже перевів замовлення далі (наприклад, у «Друк» `22`), буде `order_intake_skipped_by_order_status` і нічого не надішлеться. `20` береться з `materialsStatusId` у `config/business-rules/reaction-status-rules.json`; `test:order:trigger` за замовчуванням шле `status_id=20`, тож якщо значення в правилах змінять, додати `--status-id=<STATUS_ID>`.
+4. Без `--force`. Прапорець `--force` (`context.force = true`) вимикає обидві перевірки статусу, для повтору DLQ його не використовувати.
+5. Межа захисту: воркер не дивиться в `telegram_message_map`. Якщо замовлення ще в `20`, але комплект уже надіслано після DLQ, повтор надішле дубль; тому крок 8 відсіює `sent_after_dlq = t`. Для DLQ з `401` до Telegram нічого не доходило: `getOrder` у CRM іде першим, до генерації PDF.
+
+Відкат:
+- Крок 2 показав не `200`: файл не змінювався, відкат не потрібен.
+- Після кроків 4-7 щось пішло не так (зламаний рядок, воркери не стартують): повернути бекап і повторити команду перестворення з кроку 6.
+
+```bash
+cd <APP_DIR> && cat <BACKUP_FILE> > .env.production && grep -c '^KEYCRM_TOKEN=' .env.production
+```
+
+Очікування: `1`. Застереження: старий ключ уже відкликано, тому з бекапом воркери знову отримуватимуть `401`. Відкат лише повертає файл у відомий стан; виправлення: правильний новий ключ і кроки 1-7 заново.
+- Повтор (кроки 9-10) не відкочується: надіслані в `ОБРОБКА` повідомлення лишаються. Сам повтор статус у CRM не ставить, але при новій помилці воркер штатно переведе замовлення в «Без файлу» (`40`) або в «Немає в тг» (`59`), як для будь-якого замовлення. Дубль, якщо з'явився, видалити в Telegram вручну.
+- `<BACKUP_FILE>` містить старий токен: права ті самі, що в `.env.production`; видалити, коли новий ключ підтверджено.
+
+Реакції за час інциденту: reaction-worker теж отримував `401`, тому реакції могли впасти в DLQ `reaction_intake`. Там помилка обгорнута (`errorType` = `ReactionProcessingError`, `failureKind` = `reaction_processing`, `error` = `Failed to update CRM order status from reaction: CRM request failed (401)...`). Цей розділ їх не повторює: перевірити записи в `dead_letters` з `queue = 'reaction_intake'` і `error LIKE '%CRM request failed (401)%'` і вирішити окремо (наприклад, перевести статус у CRM вручну).
+
 ### 4.3 Telegram недоступний / rate limit
 Ознаки:
 - помилки `Telegram ... failed (429/5xx)`;
@@ -399,7 +600,7 @@ Retry немає для:
 - `CrmApiError`, `crm_retry`.
 
 Дії:
-1. Перевірити токен і доступність KeyCRM.
+1. Перевірити токен і доступність KeyCRM. Якщо помилка `CRM request failed (401)`, ключ перевипущено або відкликано: діяти за 4.2.2.
 2. Перевірити `KEYCRM_API_BASE`.
 3. Дочекатися автоматичних retry; при вичерпанні - переглянути DLQ.
 
