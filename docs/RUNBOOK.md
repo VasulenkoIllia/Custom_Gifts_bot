@@ -224,16 +224,18 @@ PGPASSWORD=custom_gifts psql -h 127.0.0.1 -p 5433 -U custom_gifts -d custom_gift
 8. Прогнати міграції:
    - `docker compose -f docker-compose.prod.yml --env-file .env.production --profile ops run --rm migrate`
 9. Підняти прод-сервіси:
-   - `docker compose -f docker-compose.prod.yml --env-file .env.production up -d --build receiver order-worker reaction-worker`
+   - `docker compose -f docker-compose.prod.yml --env-file .env.production up -d --build --scale order-worker=4 receiver order-worker reaction-worker`
 10. Перевірити стан контейнерів:
    - `docker compose -f docker-compose.prod.yml --env-file .env.production ps`
 11. Перевірити health (через Traefik і зовні):
    - `curl -sk https://127.0.0.1/health -H 'Host: <APP_DOMAIN>'`
    - `curl -fsS https://<APP_DOMAIN>/health`
-12. Перезапуск після наступних оновлень коду:
-   - `docker compose -f docker-compose.prod.yml --env-file .env.production up -d --build receiver order-worker reaction-worker`
+12. Перезапуск після наступних оновлень коду (спершу подивитися поточну кількість `order-worker`):
+   - `docker compose -f docker-compose.prod.yml --env-file .env.production ps order-worker`
+   - `docker compose -f docker-compose.prod.yml --env-file .env.production up -d --build --scale order-worker=4 receiver order-worker reaction-worker`
 
 Примітки:
+- `--scale order-worker=4` у кроках 9 і 12 обов'язковий: у `docker-compose.prod.yml` кількість реплік не задана, і без прапорця compose лишить один `order-worker`. `4` відповідає проду на 28.11.2026; якщо `ps` показав інше число, підставити його (так само в 4.2.2);
 - production image already includes `tzdata`, `ghostscript` і compiled `dist/scripts/*`;
 - app services run with `init: true`, що важливо для дочірніх процесів PDF pipeline;
 - operational scripts on the server should be executed from the container through `npm run ...`, not through `tsx src/...`.
