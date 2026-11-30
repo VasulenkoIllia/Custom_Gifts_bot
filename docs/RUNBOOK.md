@@ -420,7 +420,8 @@ cd <APP_DIR> && docker compose -f docker-compose.prod.yml --env-file .env.produc
 Що перестворюємо і що ні:
 - `order-worker` і `reaction-worker` ходять у KeyCRM, їх треба перестворити: `env_file` читається лише при створенні контейнера, `docker compose restart` новий токен не підхопить;
 - `receiver` у KeyCRM не ходить (лише приймає webhook і пише в чергу), тому його не чіпаємо і не втрачаємо webhook під час ротації;
-- наслідок: у контейнері `receiver` лишається старий токен до наступного деплою, тому ops-скрипти, які викликають KeyCRM (`test:orders:snapshot`, `test:orders:set-status`, `test:orders:restore`), до того часу запускати через `exec order-worker`, а не `exec receiver`. `test:order:trigger` у CRM не ходить, його запускати з `receiver`.
+- наслідок: у контейнері `receiver` лишається старий токен до наступного деплою, тому ops-скрипти, які викликають KeyCRM (`test:orders:snapshot`, `test:orders:set-status`, `test:orders:restore`), до того часу запускати через `exec order-worker`, а не `exec receiver`. `test:order:trigger` у CRM не ходить, його запускати з `receiver`;
+- так було після ротації 28.11.2026: `receiver` не перестворювали, у ньому лишався старий токен, і GET у KeyCRM з цього контейнера повертав `401`, поки деплой 30.11.2026 не перестворив `receiver`. Тому read-only запити до KeyCRM на сервері (перевірка замовлення, `test:orders:snapshot`) робити з `order-worker`: його перестворюють при кожній ротації, і в ньому завжди поточний токен.
 
 Кроки ротації:
 1. Ввести новий ключ у змінну сесії (значення не виводиться і не потрапляє в history):
