@@ -198,3 +198,67 @@ test("TelegramDeliveryService reuses stored delivery result without calling runt
   assert.equal(senderCalls, 1);
   assert.deepEqual(second, first);
 });
+
+test("TelegramDeliveryService passes customer comment to sender and keys only non-blank comments", async () => {
+  const deliveryKeys: string[] = [];
+  const receivedComments: Array<string | null | undefined> = [];
+
+  const service = new TelegramDeliveryService({
+    botToken: "token",
+    chatId: "-100",
+    messageThreadId: "",
+    requestOptions: {
+      timeoutMs: 30_000,
+      retries: 2,
+      retryBaseMs: 900,
+    },
+    sender: async (input) => {
+      receivedComments.push(input.customerComment);
+      return {
+        chat_id: "-100",
+        message_thread_id: null,
+        preview_count: 0,
+        preview_message_ids: [],
+        preview_errors: [],
+        message_count: 1,
+        message_ids: [701],
+        caption: "ok",
+      };
+    },
+    deliveryStore: {
+      acquire: async (params) => {
+        deliveryKeys.push(params.deliveryKey);
+        return { outcome: "acquired" };
+      },
+      complete: async () => undefined,
+      release: async () => undefined,
+    },
+  });
+
+  const input = {
+    orderId: "1004",
+    flags: [],
+    warnings: [],
+    qrUrl: null,
+    previewImages: [],
+    generatedFiles: [
+      {
+        type: "poster" as const,
+        filename: "CGU_AA5_1004_1_1.pdf",
+        path: "/tmp/file4.pdf",
+        details: {},
+      },
+    ],
+  };
+
+  await service.sendOrderMaterials(input);
+  await service.sendOrderMaterials({ ...input, customerComment: "   " });
+  await service.sendOrderMaterials({ ...input, customerComment: "Без коробки" });
+
+  // Golden value computed by the code before customerComment existed: orders without a
+  // comment must keep their delivery keys, otherwise replays would resend them.
+  assert.equal(deliveryKeys[0], "delivery:10640cbd88d11d3ad9ecccd7f181130a6472f144");
+  assert.equal(deliveryKeys[1], deliveryKeys[0]);
+  assert.notEqual(deliveryKeys[2], deliveryKeys[0]);
+  assert.deepEqual(receivedComments, [null, "   ", "Без коробки"]);
+});

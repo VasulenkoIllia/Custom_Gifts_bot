@@ -47,6 +47,7 @@ type BuildCaptionParams = {
   warnings: string[];
   qrUrl: string | null;
   pipelineMetrics?: PipelineCaptionMetrics | null;
+  customerComment?: string | null;
 };
 
 export type PipelineCaptionMetrics = {
@@ -74,6 +75,7 @@ export type SendOrderFilesInput = {
   previewImages: string[];
   previewDetails?: PreviewCaptionDetails | null;
   pipelineMetrics?: PipelineCaptionMetrics | null;
+  customerComment?: string | null;
   generatedFiles: TelegramFile[];
   requestOptions?: RequestOptions;
 };
@@ -262,6 +264,14 @@ function formatDurationCompact(ms: number): string {
   return `${seconds}с`;
 }
 
+export function normalizeCustomerComment(value: unknown): string | null {
+  const normalized = String(value ?? "")
+    .replace(/\r\n?/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return normalized || null;
+}
+
 // ---------------------------------------------------------------------------
 // Core caption builder
 // ---------------------------------------------------------------------------
@@ -273,6 +283,7 @@ export function buildCaption({
   warnings,
   qrUrl,
   pipelineMetrics,
+  customerComment,
 }: BuildCaptionParams): string {
   const normalizedWarnings = Array.isArray(warnings)
     ? warnings.map((item) => String(item ?? "").trim()).filter(Boolean)
@@ -294,28 +305,9 @@ export function buildCaption({
   }
 
   if (pipelineMetrics) {
-    const dpi = Math.max(0, Math.floor(Number(pipelineMetrics.rasterizeDpi ?? 0) || 0));
-    const strictPixels = Math.max(
-      0,
-      Math.floor(Number(pipelineMetrics.finalWhiteStrictPixels ?? 0) || 0),
-    );
-    const aggressivePixels = Math.max(
-      0,
-      Math.floor(Number(pipelineMetrics.finalWhiteAggressivePixels ?? 0) || 0),
-    );
-    const correctedPixels = Math.max(
-      0,
-      Math.floor(Number(pipelineMetrics.finalWhiteCorrectedPixels ?? 0) || 0),
-    );
-
-    lines.push(
-      "",
-      `DPI: ${dpi} | Білий (px): strict=${strictPixels} | agg=${aggressivePixels} | corrected=${correctedPixels}`,
-    );
-
     const processingDurationMs = Number(pipelineMetrics.orderProcessingDurationMs);
     if (Number.isFinite(processingDurationMs) && processingDurationMs >= 0) {
-      lines.push(`Час опрацювання: ${formatDurationCompact(processingDurationMs)}`);
+      lines.push("", `Час опрацювання: ${formatDurationCompact(processingDurationMs)}`);
     }
   }
 
@@ -327,12 +319,20 @@ export function buildCaption({
     lines.push("", ...normalizedFlags);
   }
 
+  // Kept last: when the caption exceeds the Telegram limit, the comment is cut, not the flags.
+  const normalizedComment = normalizeCustomerComment(customerComment);
+  if (normalizedComment) {
+    lines.push("", "Коментар клієнта:", normalizedComment);
+  }
+
   const caption = lines.join("\n");
   if (caption.length <= MAX_CAPTION_LENGTH) {
     return caption;
   }
 
-  return `${caption.slice(0, MAX_CAPTION_LENGTH - 3)}...`;
+  // The tail is client text that may end in an emoji: drop a cut-off high surrogate.
+  const truncated = caption.slice(0, MAX_CAPTION_LENGTH - 3).replace(/[\uD800-\uDBFF]$/, "");
+  return `${truncated}...`;
 }
 
 export function buildPreviewCaption(params: {
@@ -842,6 +842,7 @@ export async function sendOrderFilesToTelegram({
   previewImages,
   previewDetails,
   pipelineMetrics,
+  customerComment,
   generatedFiles,
   requestOptions = {},
 }: SendOrderFilesInput): Promise<SendOrderFilesResult> {
@@ -869,6 +870,7 @@ export async function sendOrderFilesToTelegram({
     warnings: [...(Array.isArray(warnings) ? warnings : []), ...previewWarnings],
     qrUrl,
     pipelineMetrics: pipelineMetrics ?? null,
+    customerComment: customerComment ?? null,
   });
 
   const sentMessages = await sendGeneratedFiles({

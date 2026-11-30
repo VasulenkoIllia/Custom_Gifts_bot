@@ -555,6 +555,7 @@ export function createOrderIntakeWorker({
         previewImages: layoutPlan.previewImages,
         previewDetails,
         pipelineMetrics,
+        customerComment: order.buyer_comment ?? null,
         generatedFiles: pdfResult.generated,
       });
     } catch (error) {

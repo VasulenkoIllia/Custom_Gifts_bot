@@ -308,7 +308,7 @@ curl -X POST "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook" \
    - poster проходить один основний white cleanup pass на ефективному DPI замовлення;
    - після CMYK конверсії виконується residual near-white postcheck;
    - якщо residual перевищує поріг — один aggressive retry pass, після якого повторна CMYK конверсія;
-   - у Telegram caption відображається `corrected=<N>` — кількість пікселів, виправлених finalPreflight.
+   - у лозі `pdf_pipeline_finished` поле `finalPreflightCorrectedPixels` — кількість пікселів, виправлених finalPreflight (у Telegram caption метрики білого не виводяться).
 11. Для preview-повідомлення в `ОБРОБКА`:
    - перше preview має містити блок `Кількість` у форматі `<SKU> × N шт`;
    - в кількість входять базові товари (позиції без `_parentKey`);
@@ -317,6 +317,10 @@ curl -X POST "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook" \
    - QR коди рендеруються на 600 DPI-еквіваленті цільового фізичного розміру (A5 ~472px, A4 ~709px) замість дефолтного ~100px;
    - Spotify коди також масштабуються на тій же DPI-еквіваленті, усуваючи downsampling з API 640px;
    - коди повинні виглядати чіткими без видимих upscaling артефактів.
+13. Для order з коментарем клієнта (`buyer_comment` у KeyCRM):
+   - caption PDF закінчується блоком `Коментар клієнта:` з цим текстом;
+   - після `❤️` коментар приходить у `ЗАМОВЛЕННЯ` разом із PDF;
+   - без коментаря блоку немає.
 
 ## 4. Реакція на інциденти
 ### 4.1 Deterministic missing-file

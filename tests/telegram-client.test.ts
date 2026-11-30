@@ -47,7 +47,7 @@ test("buildCaption highlights manual A6 and keychain flags", () => {
   assert.match(caption, /\n📌 QR \+\n📌 A6 \+\n📌 B \+/);
 });
 
-test("buildCaption includes DPI and final white metrics when provided", () => {
+test("buildCaption shows processing time but hides DPI and white metrics", () => {
   const caption = buildCaption({
     orderId: "558",
     fileNames: ["CGU_AA5_558_1_1.pdf"],
@@ -63,8 +63,71 @@ test("buildCaption includes DPI and final white metrics when provided", () => {
     },
   });
 
-  assert.match(caption, /\nDPI: 1200 \| Білий \(px\): strict=0 \| agg=0 \| corrected=0/);
-  assert.match(caption, /\nЧас опрацювання: 2хв 5с/);
+  assert.equal(
+    caption,
+    "✅ Замовлення 558\n\nФайли:\nCGU_AA5_558_1_1.pdf\n\nЧас опрацювання: 2хв 5с",
+  );
+});
+
+test("buildCaption appends normalized customer comment after flags", () => {
+  const caption = buildCaption({
+    orderId: "559",
+    fileNames: ["CGU_AA5_559_1_1.pdf"],
+    flags: ["QR +"],
+    warnings: [],
+    qrUrl: null,
+    customerComment: "  Без коробки, будь ласка\r\n\r\n\r\n\r\nДякую  ",
+  });
+
+  assert.match(
+    caption,
+    /\n📌 QR \+\n\nКоментар клієнта:\nБез коробки, будь ласка\n\nДякую$/,
+  );
+});
+
+test("buildCaption omits customer comment block when comment is blank", () => {
+  for (const customerComment of [null, undefined, "", "   \r\n  "]) {
+    const caption = buildCaption({
+      orderId: "560",
+      fileNames: ["CGU_AA5_560_1_1.pdf"],
+      flags: [],
+      warnings: [],
+      qrUrl: null,
+      customerComment,
+    });
+
+    assert.doesNotMatch(caption, /Коментар клієнта/);
+  }
+});
+
+test("buildCaption truncates long customer comment but keeps flags", () => {
+  const caption = buildCaption({
+    orderId: "561",
+    fileNames: ["CGU_AA5_561_1_1.pdf"],
+    flags: ["Термінове"],
+    warnings: [],
+    qrUrl: null,
+    customerComment: "а".repeat(2000),
+  });
+
+  assert.equal(caption.length, 1024);
+  assert.match(caption, /\n📌 Термінове\n\nКоментар клієнта:\nа+\.\.\.$/);
+});
+
+test("buildCaption does not leave half of an emoji when truncating customer comment", () => {
+  for (const customerComment of ["😍".repeat(600), `a${"😍".repeat(600)}`]) {
+    const caption = buildCaption({
+      orderId: "562",
+      fileNames: ["CGU_AA5_562_1_1.pdf"],
+      flags: [],
+      warnings: [],
+      qrUrl: null,
+      customerComment,
+    });
+
+    assert.ok(caption.length <= 1024);
+    assert.match(caption, /😍\.\.\.$/);
+  }
 });
 
 test("buildPreviewCaption includes engraving and sticker text when present", () => {
@@ -167,6 +230,7 @@ test("sendOrderFilesToTelegram keeps preview ids separate from file message ids"
       engravingTexts: ["23.06.1999"],
       stickerTexts: ["Cancer"],
     },
+    customerComment: "Без коробки",
     generatedFiles: [
       {
         filename: "CGU_AA5_29403_1_1.pdf",
@@ -182,5 +246,7 @@ test("sendOrderFilesToTelegram keeps preview ids separate from file message ids"
   assert.equal(result.message_count, 1);
   assert.match(previewCaption, /\nГравіювання:\n- 23\.06\.1999/);
   assert.match(previewCaption, /\nСтікер:\n- Cancer/);
+  assert.doesNotMatch(previewCaption, /Коментар клієнта/);
   assert.doesNotMatch(fileCaption, /Гравіювання|Стікер/);
+  assert.match(fileCaption, /\n\nКоментар клієнта:\nБез коробки$/);
 });

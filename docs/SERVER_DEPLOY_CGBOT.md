@@ -173,11 +173,11 @@ docker compose -f docker-compose.prod.yml --env-file .env.production exec receiv
 
 PDF pipeline validation examples:
 ```bash
-# standard SKU order should log rasterizeDpi=800 and Telegram caption DPI: 800
+# standard SKU order should log rasterizeDpi=800
 docker compose -f docker-compose.prod.yml --env-file .env.production exec receiver \
   npm run test:order:trigger -- --order-id=<STANDARD_ORDER_ID>
 
-# high-detail SKU order should log rasterizeDpi=1200 and Telegram caption DPI: 1200
+# high-detail SKU order should log rasterizeDpi=1200
 docker compose -f docker-compose.prod.yml --env-file .env.production exec receiver \
   npm run test:order:trigger -- --order-id=<HIGH_DETAIL_ORDER_ID>
 ```
@@ -210,8 +210,8 @@ After the first server test orders, verify:
 
 - `order-worker` logs contain `pdf_pipeline_started` with `rasterizeDpi=800` for standard SKU orders.
 - `order-worker` logs contain `pdf_pipeline_started` with `rasterizeDpi=1200` for high-detail SKU orders.
-- Telegram caption contains `DPI`, `strict`, `agg`, `corrected`, and `Час опрацювання`.
-- Normal orders should usually have `corrected=0` with `OFFWHITE_HEX=F7F6F2`.
+- Telegram PDF caption contains `Час опрацювання` and no `DPI` / `Білий (px)` line.
+- For an order with a client comment in KeyCRM, the PDF caption ends with `Коментар клієнта:` and the comment text.
 - `pdf_pipeline_finished.finalPreflightCorrectedPixels` should stay `0` or close to `0` on most orders.
 - З 4 воркерами `gs` процеси не повинні перевищувати 4 одночасно (1 per worker).
 - Перевірити що запущено саме 4 order-worker контейнери: `docker compose ... ps | grep order-worker` має показати `order-worker-1..4`.

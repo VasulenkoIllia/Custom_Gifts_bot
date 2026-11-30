@@ -32,7 +32,8 @@
   - тексти engraving/sticker, якщо вони є;
 - аддони з `_parentKey` не дублюються як окремі рядки в блоці `Кількість`
 - у sticker emoji автоматично вирізаються; якщо після цього текст порожній, sticker вважається `без тексту`
-- після `❤️` order переходить у `Друк`, а PDF копіюються в `ЗАМОВЛЕННЯ`
+- caption PDF закінчується блоком `Коментар клієнта:` (поле `buyer_comment` з `GET /order/{id}`), якщо клієнт залишив коментар; коментар читається один раз при обробці, пізніші правки в KeyCRM у Telegram не потрапляють
+- після `❤️` order переходить у `Друк`, а PDF копіюються в `ЗАМОВЛЕННЯ` разом із caption, тобто і з коментарем клієнта
 
 ## 1. Як має працювати webhook у production
 - KeyCRM надсилає webhook у receiver.
@@ -197,9 +198,8 @@ Ghostscript concurrency:
 - Причина попереднього `maxGhostscriptProcesses=3` при `ORDER_QUEUE_CONCURRENCY=2`: finalPreflight і QR/Spotify post-embed CMYK запускались після `generateMaterialFiles` без semaphore і могли накладатися на генерацію іншого order.
 - Після виправлення всі ці операції беруть один shared rasterize semaphore у межах `PdfPipelineService`.
 
-У Telegram caption додаються технічні метрики:
-- `DPI: <N> | Білий (px): strict=<N> | agg=<N> | corrected=<N>`
-- `Час опрацювання: <Nс | Mхв Sс | Hг Mхв Sс>`
+У Telegram caption PDF показується тільки `Час опрацювання: <Nс | Mхв Sс | Hг Mхв Sс>`.
+DPI і метрики білого в caption не виводяться: `rasterizeDpi` і `finalPreflightCorrectedPixels` дивитися в лозі `pdf_pipeline_finished`.
 
 Для CMYK артефактів на тонких краях доступний lossless режим:
 - `PDF_CMYK_LOSSLESS=true`

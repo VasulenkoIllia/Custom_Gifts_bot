@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { PdfGeneratedFile } from "../pdf/pdf.types";
 import type { TelegramDeliveryRecord } from "./db-telegram-delivery-store";
 import {
+  normalizeCustomerComment,
   sendOrderFilesToTelegram,
   type PreviewCaptionDetails,
   type PipelineCaptionMetrics,
@@ -21,6 +22,7 @@ type TelegramDeliveryInput = {
   previewImages: string[];
   previewDetails?: PreviewCaptionDetails | null;
   pipelineMetrics?: PipelineCaptionMetrics | null;
+  customerComment?: string | null;
   generatedFiles: PdfGeneratedFile[];
 };
 
@@ -113,6 +115,7 @@ export class TelegramDeliveryService {
       qrUrl: input.qrUrl,
       previewImages: input.previewImages,
       pipelineMetrics: input.pipelineMetrics ?? null,
+      customerComment: input.customerComment ?? null,
       generatedFiles: input.generatedFiles,
     });
     if (this.deliveryStore) {
@@ -155,6 +158,7 @@ export class TelegramDeliveryService {
         previewImages: Array.isArray(input.previewImages) ? input.previewImages : [],
         previewDetails: input.previewDetails ?? null,
         pipelineMetrics: input.pipelineMetrics ?? null,
+        customerComment: input.customerComment ?? null,
         generatedFiles: input.generatedFiles.map((item) => ({
           path: item.path,
           filename: item.filename,
@@ -218,6 +222,7 @@ function buildDeliveryKey(input: {
   previewImages: string[];
   previewDetails?: PreviewCaptionDetails | null;
   pipelineMetrics?: PipelineCaptionMetrics | null;
+  customerComment?: string | null;
   generatedFiles: PdfGeneratedFile[];
 }): string {
   const signature = JSON.stringify({
@@ -258,6 +263,8 @@ function buildDeliveryKey(input: {
           ),
         }
       : null,
+    // JSON.stringify drops undefined, so keys of orders without a comment stay as before.
+    customerComment: normalizeCustomerComment(input.customerComment) ?? undefined,
     generatedFiles: (input.generatedFiles ?? [])
       .map((item) => ({
         type: item.type,

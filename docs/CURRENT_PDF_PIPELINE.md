@@ -60,17 +60,13 @@ Retry palette for current default:
 
 ## Telegram Metrics
 
-The production caption includes:
+The production PDF caption shows only `Час опрацювання: <...>`, the end-to-end order processing time inside the order worker.
 
-- `DPI: <N>`
-- `Білий (px): strict=<N> | agg=<N> | corrected=<N>`
-- `Час опрацювання: <...>`
+DPI and white metrics are not shown in the caption. Use the `pdf_pipeline_finished` log instead:
 
-Meaning:
-
-- `strict` and `agg` are the final residual near-white pixel counts after finalPreflight.
-- `corrected` is the number of pixels corrected by finalPreflight retry. For the validated `F7F6F2` broad run this was `0` on all matched successful orders.
-- Time is end-to-end order processing time inside the order worker.
+- `rasterizeDpi` is the DPI the order was processed with.
+- `finalPreflightCorrectedPixels` is the number of pixels corrected by finalPreflight retry. For the validated `F7F6F2` broad run this was `0` on all matched successful orders.
+- Residual near-white counts (`residual_strict_white_pixels`, `residual_aggressive_white_pixels`) are kept only in the generated file details and are not logged.
 
 ## Ghostscript Concurrency
 
@@ -116,7 +112,7 @@ Artifacts:
 After deploying to the server, test with the same production env and verify:
 
 - `pdf_pipeline_started.rasterizeDpi` is `800` for standard SKUs and `1200` for high-detail SKUs.
-- Telegram caption shows expected `DPI`, `strict`, `agg`, `corrected`, and processing time.
+- Telegram caption shows processing time; `pdf_pipeline_finished` logs the expected `rasterizeDpi` and `finalPreflightCorrectedPixels`.
 - `finalPreflightCorrectedPixels` stays `0` or near `0` for most normal orders.
 - Ghostscript process count does not exceed the configured cap under `ORDER_QUEUE_CONCURRENCY=2`.
 - Missing design source orders fail deterministically before PDF generation and do not use preview as print source.

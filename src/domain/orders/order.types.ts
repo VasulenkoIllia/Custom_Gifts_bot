@@ -24,6 +24,7 @@ export type KeycrmOrder = {
   status_id?: number;
   source_id?: number;
   source_uuid?: string;
+  buyer_comment?: string | null;
   products?: KeycrmOrderProduct[];
   [key: string]: unknown;
 };

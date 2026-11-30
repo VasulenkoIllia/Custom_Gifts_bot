@@ -550,7 +550,7 @@ test("order worker hides QR url in caption payload when QR was not embedded", as
   assert.equal(receivedQrUrl, "null");
 });
 
-test("order worker forwards rasterize DPI and final white metrics into telegram payload", async () => {
+test("order worker forwards pipeline metrics and customer comment into telegram payload", async () => {
   let receivedPipelineMetrics:
     | {
         rasterizeDpi: number;
@@ -560,6 +560,7 @@ test("order worker forwards rasterize DPI and final white metrics into telegram 
         orderProcessingDurationMs: number;
       }
     | null = null;
+  let receivedCustomerComment: string | null | undefined;
 
   const worker = createOrderIntakeWorker({
     logger: logger(),
@@ -567,7 +568,12 @@ test("order worker forwards rasterize DPI and final white metrics into telegram 
     missingFileStatusId: 40,
     opsAlertService: opsAlertService(),
     crmClient: {
-      getOrder: async () => ({ id: 123, status_id: 20, products: [] }),
+      getOrder: async () => ({
+        id: 123,
+        status_id: 20,
+        buyer_comment: "Без коробки",
+        products: [],
+      }),
       updateOrderStatus: async () => ({ id: 123, status_id: 20, products: [] }),
     },
     layoutPlanBuilder: {
@@ -633,8 +639,10 @@ test("order worker forwards rasterize DPI and final white metrics into telegram 
           finalWhiteCorrectedPixels: number;
           orderProcessingDurationMs: number;
         } | null;
+        customerComment?: string | null;
       }) => {
         receivedPipelineMetrics = input.pipelineMetrics ?? null;
+        receivedCustomerComment = input.customerComment;
         return {
           chatId: "-100",
           messageIds: [101],
@@ -674,6 +682,7 @@ test("order worker forwards rasterize DPI and final white metrics into telegram 
   assert.equal(metrics.finalWhiteCorrectedPixels, 12);
   assert.ok(Number.isFinite(metrics.orderProcessingDurationMs));
   assert.ok(metrics.orderProcessingDurationMs >= 0);
+  assert.equal(receivedCustomerComment, "Без коробки");
 });
 
 test("order worker moves order to missing file and alerts ops when poster source is missing", async () => {
