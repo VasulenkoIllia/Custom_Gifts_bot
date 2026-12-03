@@ -23,6 +23,13 @@ export type PdfPipelineResult = {
   rasterize_dpi?: number;
 };
 
+// 8-bit RGBA pixels, row-major, 4 bytes per pixel.
+export type RasterImage = {
+  width: number;
+  height: number;
+  data: Buffer;
+};
+
 export type GeneratePdfMaterialsInput = {
   orderId: string;
   layoutPlan: LayoutPlan;

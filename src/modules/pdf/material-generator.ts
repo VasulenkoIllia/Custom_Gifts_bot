@@ -6,7 +6,14 @@ import { PDFDocument, rgb } from "pdf-lib";
 import fontkit from "@pdf-lib/fontkit";
 import type { Font, Glyph, GlyphPosition, GlyphRun } from "@pdf-lib/fontkit";
 import QRCode from "qrcode";
-import { PNG } from "pngjs";
+import type { RasterImage } from "./pdf.types";
+import { decodeRgbaPngFile } from "./raster-png-decoder";
+import {
+  drawImageXObject,
+  embedImageXObject,
+  embedRgbaRaster,
+  type FillRows,
+} from "./raster-pdf-image";
 
 // ---------------------------------------------------------------------------
 // Internal fontkit extension – `commands` and `name` are not in the public types
@@ -63,8 +70,10 @@ type NormalizedSourceRequestOptions = {
 
 type RgbColor = { r: number; g: number; b: number; hex: string };
 
+// Builders write into `mask` (zeroed, width * height) so one buffer serves every pass.
 type WhiteMaskOptions = {
-  png: PNG;
+  png: RasterImage;
+  mask: Float32Array;
   threshold: number;
   maxSaturation: number;
   minAlpha: number;
@@ -78,7 +87,8 @@ type PhotoshopLikeMaskOptions = WhiteMaskOptions & {
 };
 
 type ResidualCleanupMaskOptions = {
-  png: PNG;
+  png: RasterImage;
+  mask: Float32Array;
   minAlpha: number;
   premultiplied: boolean;
   strictMinChannel?: number;
@@ -86,7 +96,8 @@ type ResidualCleanupMaskOptions = {
 };
 
 type HardCleanupMaskOptions = {
-  png: PNG;
+  png: RasterImage;
+  mask: Float32Array;
   minAlpha: number;
   premultiplied: boolean;
   hardMinChannel?: number;
@@ -96,7 +107,7 @@ type HardCleanupMaskOptions = {
 };
 
 type FillPinholeOptions = {
-  png: PNG;
+  png: RasterImage;
   mask: Float32Array;
   minNeighborMask?: number;
   maxAlpha?: number;
@@ -104,15 +115,18 @@ type FillPinholeOptions = {
 };
 
 type ApplyMaskOptions = {
-  png: PNG;
+  png: RasterImage;
   mask: Float32Array;
   targetRgb: RgbColor;
   premultiplied: boolean;
   forceOpaqueOnStrongMask?: boolean;
 };
 
+type MaskScratch = { mask: Float32Array | null };
+
 type RecolorWhiteOptions = {
-  pngPath: string;
+  raster: RasterImage;
+  maskScratch: MaskScratch;
   targetRgb: RgbColor;
   threshold: number;
   maxSaturation: number;
@@ -651,14 +665,14 @@ function parseHexColor(hex: unknown): RgbColor {
   };
 }
 
-function isNearWhitePixel(options: {
-  red: number;
-  green: number;
-  blue: number;
-  threshold: number;
-  maxSaturation: number;
-}): boolean {
-  const { red, green, blue, threshold, maxSaturation } = options;
+// Scalar arguments on purpose: this runs per pixel, and an options object per call dominated CPU.
+function isNearWhitePixel(
+  red: number,
+  green: number,
+  blue: number,
+  threshold: number,
+  maxSaturation: number,
+): boolean {
   const maxChannel = Math.max(red, green, blue);
   const minChannel = Math.min(red, green, blue);
   if (minChannel < threshold) return false;
@@ -721,7 +735,7 @@ function deltaEToPaperWhite(lab: { l: number; a: number; b: number }): number {
 // PNG pixel helpers
 // ---------------------------------------------------------------------------
 
-function detectPremultipliedAlpha(png: PNG): boolean {
+function detectPremultipliedAlpha(png: RasterImage): boolean {
   const pixelsCount = png.width * png.height;
   if (pixelsCount <= 0) return false;
 
@@ -794,7 +808,7 @@ function writeWorkingRgb(
   data[dataIndex + 2] = Math.round((clampedBlue * alpha) / 255);
 }
 
-function sanitizeTransparentRgbInPlace(png: PNG): number {
+function sanitizeTransparentRgbInPlace(png: RasterImage): number {
   const pixelsCount = png.width * png.height;
   let zeroedPixels = 0;
 
@@ -824,9 +838,8 @@ function sanitizeTransparentRgbInPlace(png: PNG): number {
 // ---------------------------------------------------------------------------
 
 function buildThresholdWhiteMask(options: WhiteMaskOptions): Float32Array {
-  const { png, threshold, maxSaturation, minAlpha, premultiplied } = options;
+  const { png, mask, threshold, maxSaturation, minAlpha, premultiplied } = options;
   const pixelsCount = png.width * png.height;
-  const mask = new Float32Array(pixelsCount);
 
   for (let pixelIndex = 0; pixelIndex < pixelsCount; pixelIndex += 1) {
     const dataIndex = pixelIndex * 4;
@@ -834,7 +847,7 @@ function buildThresholdWhiteMask(options: WhiteMaskOptions): Float32Array {
     if (alpha <= minAlpha) continue;
 
     const rgbPixel = readWorkingRgb(png.data, dataIndex, alpha, premultiplied);
-    if (isNearWhitePixel({ ...rgbPixel, threshold, maxSaturation })) {
+    if (isNearWhitePixel(rgbPixel.red, rgbPixel.green, rgbPixel.blue, threshold, maxSaturation)) {
       mask[pixelIndex] = 1;
     }
   }
@@ -845,6 +858,7 @@ function buildThresholdWhiteMask(options: WhiteMaskOptions): Float32Array {
 function buildPhotoshopLikeWhiteMask(options: PhotoshopLikeMaskOptions): Float32Array {
   const {
     png,
+    mask,
     threshold,
     maxSaturation,
     minAlpha,
@@ -854,7 +868,6 @@ function buildPhotoshopLikeWhiteMask(options: PhotoshopLikeMaskOptions): Float32
     premultiplied,
   } = options;
   const pixelsCount = png.width * png.height;
-  const mask = new Float32Array(pixelsCount);
   const brightnessGate = Math.max(0, threshold);
   const deltaInner = Math.max(0, labDeltaEMax - labSoftness * 0.5);
   const deltaOuter = labDeltaEMax + labSoftness;
@@ -897,13 +910,13 @@ function buildResidualWhiteCleanupMask(options: ResidualCleanupMaskOptions): {
 } {
   const {
     png,
+    mask,
     minAlpha,
     premultiplied,
     strictMinChannel = 248,
     strictMaxSaturation = 0.35,
   } = options;
   const pixelsCount = png.width * png.height;
-  const mask = new Float32Array(pixelsCount);
   let candidatePixels = 0;
 
   for (let pixelIndex = 0; pixelIndex < pixelsCount; pixelIndex += 1) {
@@ -941,6 +954,7 @@ function buildHardWhiteCleanupMask(options: HardCleanupMaskOptions): {
 } {
   const {
     png,
+    mask,
     minAlpha,
     premultiplied,
     hardMinChannel = 246,
@@ -949,7 +963,6 @@ function buildHardWhiteCleanupMask(options: HardCleanupMaskOptions): {
     hardMaxSaturation = 0.6,
   } = options;
   const pixelsCount = png.width * png.height;
-  const mask = new Float32Array(pixelsCount);
   let candidatePixels = 0;
 
   for (let pixelIndex = 0; pixelIndex < pixelsCount; pixelIndex += 1) {
@@ -985,10 +998,14 @@ function fillMaskPinholes(options: FillPinholeOptions): number {
   const { png, mask, minNeighborMask = 0.86, maxAlpha = 40, minNeighbors = 6 } = options;
   const width = png.width;
   const height = png.height;
-  const marks = new Uint8Array(mask.length);
+  // Marks of row y are applied only after row y + 1 is scanned, so every decision still reads
+  // the unmodified mask (rows y - 1..y + 1), without a full-size marks buffer.
+  let previousRowMarks = new Uint8Array(width);
+  let rowMarks = new Uint8Array(width);
   let filled = 0;
 
   for (let y = 1; y < height - 1; y += 1) {
+    rowMarks.fill(0);
     for (let x = 1; x < width - 1; x += 1) {
       const pixelIndex = y * width + x;
       if (mask[pixelIndex]! >= minNeighborMask) continue;
@@ -1008,18 +1025,41 @@ function fillMaskPinholes(options: FillPinholeOptions): number {
       }
 
       if (neighbors >= minNeighbors) {
-        marks[pixelIndex] = 1;
+        rowMarks[x] = 1;
       }
     }
+
+    if (y > 1) {
+      filled += applyRowMarks(mask, previousRowMarks, (y - 1) * width);
+    }
+    [previousRowMarks, rowMarks] = [rowMarks, previousRowMarks];
   }
 
-  for (let pixelIndex = 0; pixelIndex < marks.length; pixelIndex += 1) {
-    if (!marks[pixelIndex]) continue;
-    mask[pixelIndex] = 1;
-    filled += 1;
+  if (height > 2) {
+    filled += applyRowMarks(mask, previousRowMarks, (height - 2) * width);
   }
 
   return filled;
+}
+
+function applyRowMarks(mask: Float32Array, rowMarks: Uint8Array, rowOffset: number): number {
+  let applied = 0;
+  for (let x = 0; x < rowMarks.length; x += 1) {
+    if (!rowMarks[x]) continue;
+    mask[rowOffset + x] = 1;
+    applied += 1;
+  }
+  return applied;
+}
+
+// Returns the same buffer on every call: a mask taken earlier is wiped, so finish with it first.
+function takeZeroedMask(scratch: MaskScratch, pixelsCount: number): Float32Array {
+  if (scratch.mask && scratch.mask.length === pixelsCount) {
+    scratch.mask.fill(0);
+  } else {
+    scratch.mask = new Float32Array(pixelsCount);
+  }
+  return scratch.mask;
 }
 
 function applyWhiteMaskToPng(options: ApplyMaskOptions): {
@@ -1059,7 +1099,7 @@ function applyWhiteMaskToPng(options: ApplyMaskOptions): {
 }
 
 function measureResidualNearWhitePixels(options: {
-  png: PNG;
+  png: RasterImage;
   premultiplied: boolean;
   minAlpha?: number;
   lowAlphaThreshold?: number;
@@ -1096,16 +1136,15 @@ function measureResidualNearWhitePixels(options: {
     if (alpha <= minAlpha) continue;
 
     const rgbPixel = readWorkingRgb(png.data, dataIndex, alpha, premultiplied);
-    const isStrict = isNearWhitePixel({
-      ...rgbPixel,
-      threshold: strictThreshold,
-      maxSaturation: strictMaxSaturation,
-    });
-    const isAggressive = isNearWhitePixel({
-      ...rgbPixel,
-      threshold: aggressiveThreshold,
-      maxSaturation: aggressiveMaxSaturation,
-    });
+    const { red, green, blue } = rgbPixel;
+    const isStrict = isNearWhitePixel(red, green, blue, strictThreshold, strictMaxSaturation);
+    const isAggressive = isNearWhitePixel(
+      red,
+      green,
+      blue,
+      aggressiveThreshold,
+      aggressiveMaxSaturation,
+    );
 
     if (isStrict) {
       strictWhitePixels += 1;
@@ -1131,12 +1170,13 @@ function measureResidualNearWhitePixels(options: {
 }
 
 // ---------------------------------------------------------------------------
-// PNG recolor (in-place, synchronous)
+// Raster recolor (in-place, synchronous)
 // ---------------------------------------------------------------------------
 
-function recolorWhitePngInPlace(options: RecolorWhiteOptions): RecolorWhiteStats {
+function recolorWhiteRasterInPlace(options: RecolorWhiteOptions): RecolorWhiteStats {
   const {
-    pngPath,
+    raster: png,
+    maskScratch,
     targetRgb,
     threshold,
     maxSaturation,
@@ -1157,8 +1197,7 @@ function recolorWhitePngInPlace(options: RecolorWhiteOptions): RecolorWhiteStats
     sanitizeTransparentRgb = true,
   } = options;
 
-  const pngBuffer = fs.readFileSync(pngPath);
-  const png = PNG.sync.read(pngBuffer);
+  const pixelsCount = png.width * png.height;
   const premultiplied = detectPremultipliedAlpha(png);
   const safeMode = String(mode ?? "threshold").trim().toLowerCase();
   const safeFeatherPx = Number.isFinite(Number(featherPx)) ? Math.max(0, Number(featherPx)) : 0;
@@ -1195,6 +1234,7 @@ function recolorWhitePngInPlace(options: RecolorWhiteOptions): RecolorWhiteStats
   if (safeMode === "photoshop_like") {
     selectedMask = buildPhotoshopLikeWhiteMask({
       png,
+      mask: takeZeroedMask(maskScratch, pixelsCount),
       threshold,
       maxSaturation,
       minAlpha: safeMinAlpha,
@@ -1206,6 +1246,7 @@ function recolorWhitePngInPlace(options: RecolorWhiteOptions): RecolorWhiteStats
   } else {
     selectedMask = buildThresholdWhiteMask({
       png,
+      mask: takeZeroedMask(maskScratch, pixelsCount),
       threshold,
       maxSaturation,
       minAlpha: safeMinAlpha,
@@ -1246,6 +1287,7 @@ function recolorWhitePngInPlace(options: RecolorWhiteOptions): RecolorWhiteStats
   for (let passIndex = 0; passIndex < safeCleanupPasses; passIndex += 1) {
     const cleanup = buildResidualWhiteCleanupMask({
       png,
+      mask: takeZeroedMask(maskScratch, pixelsCount),
       minAlpha: safeMinAlpha,
       premultiplied,
       strictMinChannel: safeCleanupMinChannel,
@@ -1275,6 +1317,7 @@ function recolorWhitePngInPlace(options: RecolorWhiteOptions): RecolorWhiteStats
   for (let passIndex = 0; passIndex < safeHardCleanupPasses; passIndex += 1) {
     const hardCleanup = buildHardWhiteCleanupMask({
       png,
+      mask: takeZeroedMask(maskScratch, pixelsCount),
       minAlpha: safeMinAlpha,
       premultiplied,
       hardMinChannel: safeHardCleanupMinChannel,
@@ -1308,8 +1351,6 @@ function recolorWhitePngInPlace(options: RecolorWhiteOptions): RecolorWhiteStats
     minAlpha: 0,
   });
 
-  fs.writeFileSync(pngPath, PNG.sync.write(png));
-
   return {
     replacedPixels: recolorStats.recoloredPixels,
     filledHolePixels,
@@ -1331,59 +1372,85 @@ function recolorWhitePngInPlace(options: RecolorWhiteOptions): RecolorWhiteStats
 }
 
 // ---------------------------------------------------------------------------
-// Box blur (for feathering mask)
+// Separable mask filters (feathering blur and dilation)
 // ---------------------------------------------------------------------------
 
-function boxBlurHorizontal(
-  source: Float32Array,
-  target: Float32Array,
+type LineFilter = (source: Float32Array, target: Float32Array, length: number, radius: number) => void;
+
+const MASK_COLUMN_BLOCK = 16;
+
+// Runs `filterLine` over every row, then every column, of `mask` in place. Each line is copied
+// out before filtering, so results equal a pass through a full-size temp buffer.
+function applySeparableFilterInPlace(
+  mask: Float32Array,
   width: number,
   height: number,
   radius: number,
+  filterLine: LineFilter,
 ): void {
-  const kernelSize = radius * 2 + 1;
-
+  const rowSource = new Float32Array(width);
+  const rowTarget = new Float32Array(width);
   for (let y = 0; y < height; y += 1) {
     const rowOffset = y * width;
-    let sum = 0;
+    rowSource.set(mask.subarray(rowOffset, rowOffset + width));
+    filterLine(rowSource, rowTarget, width, radius);
+    mask.set(rowTarget, rowOffset);
+  }
 
-    for (let x = -radius; x <= radius; x += 1) {
-      const sampleX = clamp(x, 0, width - 1);
-      sum += source[rowOffset + sampleX]!;
+  // Columns go in blocks: copying a block row by row reads whole cache lines of the mask.
+  const blockSource = new Float32Array(MASK_COLUMN_BLOCK * height);
+  const blockTarget = new Float32Array(MASK_COLUMN_BLOCK * height);
+  for (let blockX = 0; blockX < width; blockX += MASK_COLUMN_BLOCK) {
+    const blockWidth = Math.min(MASK_COLUMN_BLOCK, width - blockX);
+    for (let y = 0; y < height; y += 1) {
+      const rowOffset = y * width + blockX;
+      for (let column = 0; column < blockWidth; column += 1) {
+        blockSource[column * height + y] = mask[rowOffset + column]!;
+      }
     }
-
-    for (let x = 0; x < width; x += 1) {
-      target[rowOffset + x] = sum / kernelSize;
-      const removeX = clamp(x - radius, 0, width - 1);
-      const addX = clamp(x + radius + 1, 0, width - 1);
-      sum += source[rowOffset + addX]! - source[rowOffset + removeX]!;
+    for (let column = 0; column < blockWidth; column += 1) {
+      const lineStart = column * height;
+      filterLine(
+        blockSource.subarray(lineStart, lineStart + height),
+        blockTarget.subarray(lineStart, lineStart + height),
+        height,
+        radius,
+      );
+    }
+    for (let y = 0; y < height; y += 1) {
+      const rowOffset = y * width + blockX;
+      for (let column = 0; column < blockWidth; column += 1) {
+        mask[rowOffset + column] = blockTarget[column * height + y]!;
+      }
     }
   }
 }
 
-function boxBlurVertical(
-  source: Float32Array,
-  target: Float32Array,
-  width: number,
-  height: number,
-  radius: number,
-): void {
+function boxBlurLine(source: Float32Array, target: Float32Array, length: number, radius: number): void {
   const kernelSize = radius * 2 + 1;
+  let sum = 0;
 
-  for (let x = 0; x < width; x += 1) {
-    let sum = 0;
+  for (let index = -radius; index <= radius; index += 1) {
+    sum += source[clamp(index, 0, length - 1)]!;
+  }
 
-    for (let y = -radius; y <= radius; y += 1) {
-      const sampleY = clamp(y, 0, height - 1);
-      sum += source[sampleY * width + x]!;
+  for (let index = 0; index < length; index += 1) {
+    target[index] = sum / kernelSize;
+    const removeIndex = clamp(index - radius, 0, length - 1);
+    const addIndex = clamp(index + radius + 1, 0, length - 1);
+    sum += source[addIndex]! - source[removeIndex]!;
+  }
+}
+
+// Max-filter: expands the mask outward to catch anti-aliased edge pixels next to white regions.
+function dilateMaxLine(source: Float32Array, target: Float32Array, length: number, radius: number): void {
+  for (let index = 0; index < length; index += 1) {
+    let maxVal = 0;
+    for (let offset = -radius; offset <= radius; offset += 1) {
+      const val = source[clamp(index + offset, 0, length - 1)]!;
+      if (val > maxVal) maxVal = val;
     }
-
-    for (let y = 0; y < height; y += 1) {
-      target[y * width + x] = sum / kernelSize;
-      const removeY = clamp(y - radius, 0, height - 1);
-      const addY = clamp(y + radius + 1, 0, height - 1);
-      sum += source[addY * width + x]! - source[removeY * width + x]!;
-    }
+    target[index] = maxVal;
   }
 }
 
@@ -1394,56 +1461,7 @@ function blurMaskInPlace(
   radius: number,
 ): void {
   if (radius <= 0) return;
-
-  const temp = new Float32Array(mask.length);
-  boxBlurHorizontal(mask, temp, width, height, radius);
-  boxBlurVertical(temp, mask, width, height, radius);
-}
-
-// ---------------------------------------------------------------------------
-// Morphological dilation (max-filter): expands mask outward to catch
-// anti-aliased edge pixels that are adjacent to detected white regions.
-// Uses separable 1D max passes for O(n*r) performance.
-// ---------------------------------------------------------------------------
-
-function dilateMaxHorizontal(
-  source: Float32Array,
-  target: Float32Array,
-  width: number,
-  height: number,
-  radius: number,
-): void {
-  for (let y = 0; y < height; y += 1) {
-    for (let x = 0; x < width; x += 1) {
-      let maxVal = 0;
-      for (let dx = -radius; dx <= radius; dx += 1) {
-        const nx = clamp(x + dx, 0, width - 1);
-        const val = source[y * width + nx]!;
-        if (val > maxVal) maxVal = val;
-      }
-      target[y * width + x] = maxVal;
-    }
-  }
-}
-
-function dilateMaxVertical(
-  source: Float32Array,
-  target: Float32Array,
-  width: number,
-  height: number,
-  radius: number,
-): void {
-  for (let x = 0; x < width; x += 1) {
-    for (let y = 0; y < height; y += 1) {
-      let maxVal = 0;
-      for (let dy = -radius; dy <= radius; dy += 1) {
-        const ny = clamp(y + dy, 0, height - 1);
-        const val = source[ny * width + x]!;
-        if (val > maxVal) maxVal = val;
-      }
-      target[y * width + x] = maxVal;
-    }
-  }
+  applySeparableFilterInPlace(mask, width, height, radius, boxBlurLine);
 }
 
 function dilateMaskInPlace(
@@ -1453,49 +1471,23 @@ function dilateMaskInPlace(
   radius: number,
 ): void {
   if (radius <= 0) return;
-
-  const temp = new Float32Array(mask.length);
-  dilateMaxHorizontal(mask, temp, width, height, radius);
-  dilateMaxVertical(temp, mask, width, height, radius);
+  applySeparableFilterInPlace(mask, width, height, radius, dilateMaxLine);
 }
 
 // ---------------------------------------------------------------------------
 // PDF rebuild helpers
 // ---------------------------------------------------------------------------
 
-async function rebuildPdfFromPngs(options: {
-  sourcePdfPath: string;
-  pngPaths: string[];
-  outputPdfPath: string;
-}): Promise<void> {
-  const sourceBytes = await fsp.readFile(options.sourcePdfPath);
-  const sourceDoc = await PDFDocument.load(sourceBytes);
-  const sourcePages = sourceDoc.getPages();
+type PageSizePt = { widthPt: number; heightPt: number };
 
-  if (sourcePages.length !== options.pngPaths.length) {
-    throw new Error(
-      `Rasterization page count mismatch: source=${sourcePages.length}, png=${options.pngPaths.length}`,
-    );
-  }
+type RecoloredPageKind = "full_page" | "opaque_crop" | "soft_mask_fallback" | "empty";
 
-  const outDoc = await PDFDocument.create();
-
-  for (let index = 0; index < options.pngPaths.length; index += 1) {
-    const page = sourcePages[index]!;
-    const width = page.getWidth();
-    const height = page.getHeight();
-    const outPage = outDoc.addPage([width, height]);
-    const pngBytes = await fsp.readFile(options.pngPaths[index]!);
-    const pngImage = await outDoc.embedPng(pngBytes);
-
-    outPage.drawImage(pngImage, { x: 0, y: 0, width, height });
-  }
-
-  const outBytes = await outDoc.save();
-  await fsp.writeFile(options.outputPdfPath, outBytes);
+async function readPdfPageSizes(pdfPath: string): Promise<PageSizePt[]> {
+  const sourceDoc = await PDFDocument.load(await fsp.readFile(pdfPath));
+  return sourceDoc.getPages().map((page) => ({ widthPt: page.getWidth(), heightPt: page.getHeight() }));
 }
 
-function findNonTransparentBoundingBox(png: PNG): BboxType | null {
+function findNonTransparentBoundingBox(png: RasterImage): BboxType | null {
   const width = png.width;
   const height = png.height;
   let minX = width;
@@ -1518,39 +1510,40 @@ function findNonTransparentBoundingBox(png: PNG): BboxType | null {
   return { x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1 };
 }
 
-function buildOpaqueCropPngBuffer(options: {
-  sourcePng: PNG;
+// RGB rows of the bbox flattened to opaque: working (un-premultiplied) colour where alpha > 0,
+// black where the pixel is fully transparent.
+function opaqueCropRgbRows(options: {
+  raster: RasterImage;
   bbox: BboxType;
   premultiplied: boolean;
-}): Buffer {
-  const { sourcePng, bbox, premultiplied } = options;
-  const out = new PNG({ width: bbox.width, height: bbox.height });
+}): FillRows {
+  const { raster, bbox, premultiplied } = options;
 
-  for (let y = 0; y < bbox.height; y += 1) {
-    for (let x = 0; x < bbox.width; x += 1) {
-      const sourceIndex = ((bbox.y + y) * sourcePng.width + (bbox.x + x)) * 4;
-      const outIndex = (y * bbox.width + x) * 4;
-      const alpha = sourcePng.data[sourceIndex + 3]!;
+  return (firstRow, rowCount, out) => {
+    let outIndex = 0;
+    for (let y = firstRow; y < firstRow + rowCount; y += 1) {
+      for (let x = 0; x < bbox.width; x += 1) {
+        const sourceIndex = ((bbox.y + y) * raster.width + (bbox.x + x)) * 4;
+        const alpha = raster.data[sourceIndex + 3]!;
 
-      if (alpha > 0) {
-        const rgbPixel = readWorkingRgb(sourcePng.data, sourceIndex, alpha, premultiplied);
-        out.data[outIndex] = rgbPixel.red;
-        out.data[outIndex + 1] = rgbPixel.green;
-        out.data[outIndex + 2] = rgbPixel.blue;
-      } else {
-        out.data[outIndex] = 0;
-        out.data[outIndex + 1] = 0;
-        out.data[outIndex + 2] = 0;
+        if (alpha > 0) {
+          const rgbPixel = readWorkingRgb(raster.data, sourceIndex, alpha, premultiplied);
+          out[outIndex] = rgbPixel.red;
+          out[outIndex + 1] = rgbPixel.green;
+          out[outIndex + 2] = rgbPixel.blue;
+        } else {
+          out[outIndex] = 0;
+          out[outIndex + 1] = 0;
+          out[outIndex + 2] = 0;
+        }
+
+        outIndex += 3;
       }
-
-      out.data[outIndex + 3] = 255;
     }
-  }
-
-  return PNG.sync.write(out);
+  };
 }
 
-function hasSignificantInternalTransparency(options: { png: PNG; bbox: BboxType }): boolean {
+function hasSignificantInternalTransparency(options: { png: RasterImage; bbox: BboxType }): boolean {
   const { png, bbox } = options;
   const totalPixels = bbox.width * bbox.height;
   if (totalPixels <= 0) return false;
@@ -1568,62 +1561,46 @@ function hasSignificantInternalTransparency(options: { png: PNG; bbox: BboxType 
   return transparentPixels > 1200 && ratio > 0.01;
 }
 
-async function rebuildPdfFromPngsWithoutSoftMask(options: {
-  sourcePdfPath: string;
-  pngPaths: string[];
-  outputPdfPath: string;
-  allowSoftMaskFallback?: boolean;
-}): Promise<{ opaqueCropPages: number; softMaskFallbackPages: number }> {
-  const { sourcePdfPath, pngPaths, outputPdfPath, allowSoftMaskFallback = false } = options;
-  const sourceBytes = await fsp.readFile(sourcePdfPath);
-  const sourceDoc = await PDFDocument.load(sourceBytes);
-  const sourcePages = sourceDoc.getPages();
+// Adds the output page for one recolored raster. With stripSoftMask the visible bbox becomes an
+// opaque crop, unless allowSoftMaskFallback keeps the alpha for pages with internal holes.
+async function appendRecoloredPage(options: {
+  outDoc: PDFDocument;
+  raster: RasterImage;
+  pageSize: PageSizePt;
+  stripSoftMask: boolean;
+  allowSoftMaskFallback: boolean;
+}): Promise<RecoloredPageKind> {
+  const { outDoc, raster, stripSoftMask, allowSoftMaskFallback } = options;
+  const { widthPt, heightPt } = options.pageSize;
+  const outPage = outDoc.addPage([widthPt, heightPt]);
+  const fullPage = { x: 0, y: 0, width: widthPt, height: heightPt };
 
-  if (sourcePages.length !== pngPaths.length) {
-    throw new Error(
-      `Rasterization page count mismatch: source=${sourcePages.length}, png=${pngPaths.length}`,
-    );
+  if (!stripSoftMask) {
+    drawImageXObject(outPage, await embedRgbaRaster(outDoc, raster), fullPage);
+    return "full_page";
   }
 
-  const outDoc = await PDFDocument.create();
-  let opaqueCropPages = 0;
-  let softMaskFallbackPages = 0;
+  const premultiplied = detectPremultipliedAlpha(raster);
+  const bbox = findNonTransparentBoundingBox(raster);
+  if (!bbox) return "empty";
 
-  for (let index = 0; index < pngPaths.length; index += 1) {
-    const sourcePage = sourcePages[index]!;
-    const pageWidthPt = sourcePage.getWidth();
-    const pageHeightPt = sourcePage.getHeight();
-    const outPage = outDoc.addPage([pageWidthPt, pageHeightPt]);
-
-    const pagePngBuffer = await fsp.readFile(pngPaths[index]!);
-    const pagePng = PNG.sync.read(pagePngBuffer);
-    const premultiplied = detectPremultipliedAlpha(pagePng);
-    const bbox = findNonTransparentBoundingBox(pagePng);
-    if (!bbox) continue;
-
-    if (allowSoftMaskFallback && hasSignificantInternalTransparency({ png: pagePng, bbox })) {
-      const fullPageImage = await outDoc.embedPng(pagePngBuffer);
-      outPage.drawImage(fullPageImage, { x: 0, y: 0, width: pageWidthPt, height: pageHeightPt });
-      softMaskFallbackPages += 1;
-      continue;
-    }
-
-    const opaqueCropBytes = buildOpaqueCropPngBuffer({ sourcePng: pagePng, bbox, premultiplied });
-    const cropImage = await outDoc.embedPng(opaqueCropBytes);
-
-    const xPt = (bbox.x / pagePng.width) * pageWidthPt;
-    const widthPt = (bbox.width / pagePng.width) * pageWidthPt;
-    const heightPt = (bbox.height / pagePng.height) * pageHeightPt;
-    const yPt = ((pagePng.height - (bbox.y + bbox.height)) / pagePng.height) * pageHeightPt;
-
-    outPage.drawImage(cropImage, { x: xPt, y: yPt, width: widthPt, height: heightPt });
-    opaqueCropPages += 1;
+  if (allowSoftMaskFallback && hasSignificantInternalTransparency({ png: raster, bbox })) {
+    drawImageXObject(outPage, await embedRgbaRaster(outDoc, raster), fullPage);
+    return "soft_mask_fallback";
   }
 
-  const outBytes = await outDoc.save();
-  await fsp.writeFile(outputPdfPath, outBytes);
-
-  return { opaqueCropPages, softMaskFallbackPages };
+  const cropRef = await embedImageXObject(outDoc, {
+    width: bbox.width,
+    height: bbox.height,
+    fillRgbRows: opaqueCropRgbRows({ raster, bbox, premultiplied }),
+  });
+  drawImageXObject(outPage, cropRef, {
+    x: (bbox.x / raster.width) * widthPt,
+    y: ((raster.height - (bbox.y + bbox.height)) / raster.height) * heightPt,
+    width: (bbox.width / raster.width) * widthPt,
+    height: (bbox.height / raster.height) * heightPt,
+  });
+  return "opaque_crop";
 }
 
 // ---------------------------------------------------------------------------
@@ -1732,6 +1709,13 @@ async function replaceWhiteInPdfWithOffWhiteInPlace(
       throw new Error("Rasterization produced no pages.");
     }
 
+    const pageSizes = await readPdfPageSizes(filePath);
+    if (pageSizes.length !== pngFiles.length) {
+      throw new Error(
+        `Rasterization page count mismatch: source=${pageSizes.length}, png=${pngFiles.length}`,
+      );
+    }
+
     let replacedPixels = 0;
     let filledHolePixels = 0;
     let forcedOpaquePixels = 0;
@@ -1748,9 +1732,26 @@ async function replaceWhiteInPdfWithOffWhiteInPlace(
     let residualStrictLowAlphaWhitePixels = 0;
     let residualAggressiveLowAlphaWhitePixels = 0;
 
-    for (const pngPath of pngFiles) {
-      const stats = recolorWhitePngInPlace({
-        pngPath,
+    // Second pass: an extra recolor on the same raster before its page is assembled.
+    // This avoids a separate GhostScript rasterize+rebuild cycle for the final strict cleanup.
+    let sp2ReplacedPixels = 0;
+    let sp2ResidualStrict = 0;
+    let sp2ResidualAggressive = 0;
+    let sp2ResidualStrictLowAlpha = 0;
+    let sp2ResidualAggressiveLowAlpha = 0;
+    const sp = options.secondPass ?? null;
+    let softMaskFallbackPages = 0;
+    let opaqueCropPages = 0;
+    const outDoc = await PDFDocument.create();
+
+    // One page at a time: the raster stays in memory from decode through recolor to the PDF
+    // image, and one mask buffer serves every pass of the page.
+    for (const [pageIndex, pngPath] of pngFiles.entries()) {
+      const raster = await decodeRgbaPngFile(pngPath);
+      const maskScratch: MaskScratch = { mask: null };
+      const stats = recolorWhiteRasterInPlace({
+        raster,
+        maskScratch,
         targetRgb,
         threshold: safeThreshold,
         maxSaturation: safeMaxSaturation,
@@ -1785,20 +1786,11 @@ async function replaceWhiteInPdfWithOffWhiteInPlace(
       residualStrictLowAlphaWhitePixels += stats.residualStrictLowAlphaWhitePixels;
       residualAggressiveLowAlphaWhitePixels += stats.residualAggressiveLowAlphaWhitePixels;
       if (stats.premultiplied_input) premultipliedPages += 1;
-    }
 
-    // Second pass: run an additional recolor on the same PNGs before rebuilding the PDF.
-    // This avoids a separate GhostScript rasterize+rebuild cycle for the final strict cleanup.
-    let sp2ReplacedPixels = 0;
-    let sp2ResidualStrict = 0;
-    let sp2ResidualAggressive = 0;
-    let sp2ResidualStrictLowAlpha = 0;
-    let sp2ResidualAggressiveLowAlpha = 0;
-    const sp = options.secondPass ?? null;
-    if (sp) {
-      for (const pngPath of pngFiles) {
-        const sp2Stats = recolorWhitePngInPlace({
-          pngPath,
+      if (sp) {
+        const sp2Stats = recolorWhiteRasterInPlace({
+          raster,
+          maskScratch,
           targetRgb,
           threshold: sp.threshold ?? safeThreshold,
           maxSaturation: sp.maxSaturation ?? safeMaxSaturation,
@@ -1824,6 +1816,21 @@ async function replaceWhiteInPdfWithOffWhiteInPlace(
         sp2ResidualStrictLowAlpha += sp2Stats.residualStrictLowAlphaWhitePixels;
         sp2ResidualAggressiveLowAlpha += sp2Stats.residualAggressiveLowAlphaWhitePixels;
       }
+      // Drop the mask before the page is deflated, so it is not held alongside the encoder output.
+      maskScratch.mask = null;
+
+      const pageKind = await appendRecoloredPage({
+        outDoc,
+        raster,
+        pageSize: pageSizes[pageIndex]!,
+        stripSoftMask: Boolean(stripSoftMask),
+        allowSoftMaskFallback: safeAllowSoftMaskFallback,
+      });
+      if (pageKind === "opaque_crop") opaqueCropPages += 1;
+      if (pageKind === "soft_mask_fallback") softMaskFallbackPages += 1;
+    }
+
+    if (sp) {
       // Override outer residual counters so the return reflects the FINAL state (after both passes).
       residualStrictWhitePixels = sp2ResidualStrict;
       residualAggressiveWhitePixels = sp2ResidualAggressive;
@@ -1831,25 +1838,8 @@ async function replaceWhiteInPdfWithOffWhiteInPlace(
       residualAggressiveLowAlphaWhitePixels = sp2ResidualAggressiveLowAlpha;
     }
 
-    let stripSoftMaskApplied = false;
-    let softMaskFallbackPages = 0;
-    let opaqueCropPages = 0;
-
-    if (stripSoftMask) {
-      const rebuildStats = await rebuildPdfFromPngsWithoutSoftMask({
-        sourcePdfPath: filePath,
-        pngPaths: pngFiles,
-        outputPdfPath,
-        allowSoftMaskFallback: safeAllowSoftMaskFallback,
-      });
-      stripSoftMaskApplied =
-        (rebuildStats?.opaqueCropPages ?? 0) > 0 &&
-        (rebuildStats?.softMaskFallbackPages ?? 0) === 0;
-      softMaskFallbackPages = rebuildStats?.softMaskFallbackPages ?? 0;
-      opaqueCropPages = rebuildStats?.opaqueCropPages ?? 0;
-    } else {
-      await rebuildPdfFromPngs({ sourcePdfPath: filePath, pngPaths: pngFiles, outputPdfPath });
-    }
+    await fsp.writeFile(outputPdfPath, await outDoc.save());
+    const stripSoftMaskApplied = opaqueCropPages > 0 && softMaskFallbackPages === 0;
 
     await fsp.rename(outputPdfPath, filePath);
 
@@ -3346,8 +3336,7 @@ export async function measureResidualNearWhiteInPdf(
     let aggressiveLowAlphaWhitePixels = 0;
 
     for (const pngPath of pngFiles) {
-      const pagePngBuffer = await fsp.readFile(pngPath);
-      const pagePng = PNG.sync.read(pagePngBuffer);
+      const pagePng = await decodeRgbaPngFile(pngPath);
       const premultiplied = detectPremultipliedAlpha(pagePng);
       const pageResidual = measureResidualNearWhitePixels({
         png: pagePng,
@@ -3392,4 +3381,7 @@ export const __materialGeneratorTestUtils = {
   resolveClusterRuns,
   getLineLayout,
   fitTextToBox,
+  blurMaskInPlace,
+  dilateMaskInPlace,
+  fillMaskPinholes,
 };

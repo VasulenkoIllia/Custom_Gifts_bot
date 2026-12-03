@@ -1,6 +1,6 @@
 # Current PDF Pipeline
 
-Last updated: 2026-04-26.
+Last updated: 2026-12-03.
 
 This is the current source of truth for how photo/poster PDFs are processed.
 
@@ -57,6 +57,36 @@ Retry palette for current default:
 
 - `EFEEEA`
 - `EBEAE6`
+
+## Raster Memory and CPU
+
+Since 2026-12-03 every white replacement pass (main recolor and the finalPreflight `enforceOffWhiteInPdf` retry) handles one page at a time without PNG round trips:
+
+1. Ghostscript `pngalpha` writes the page PNG (rendering unchanged).
+2. `src/modules/pdf/raster-png-decoder.ts` streams it into a single RGBA buffer (no extra inflated or unfiltered copies). Only 8-bit RGBA non-interlaced input is accepted; anything else fails loudly with the page file name.
+3. Recolor works in place on that buffer. All mask passes of the page share one zeroed `Float32Array`; blur and dilate use row buffers and 16-column blocks; pinhole fill keeps two rows of marks.
+4. The mask is released, then `src/modules/pdf/raster-pdf-image.ts` writes the page as raw FlateDecode image XObjects with native zlib: the same objects pdf-lib `embedPng` built (DeviceRGB 8 bpc, DeviceGray SMask with `Decode [0 1]` only when some alpha is below 255; opaque crop for stripped soft masks).
+
+Pixels and recolor/preflight statistics are identical to the previous implementation: decoded image streams and Ghostscript rasterization at the order DPI matched on 17 live orders and on the `enforce` retry path. Compressed bytes differ (native zlib instead of pako), so the intermediate RGB PDF size changes by a few percent; CMYK output is re-encoded by Ghostscript anyway.
+
+Memory model: the peak per page is about 8 bytes per pixel (RGBA 4 + Float32 mask 4) on top of the worker baseline. The largest page is the engraving page, which is a full A3 sheet (297x420 mm):
+
+| Page | 800 DPI | 1200 DPI |
+| --- | ---: | ---: |
+| Engraving (A3) | ~124 Mpx, ~1.0 GB | ~278 Mpx, ~2.2 GB |
+| Poster A4 | ~62 Mpx, ~0.5 GB | ~139 Mpx, ~1.1 GB |
+| Poster A5 | ~31 Mpx, ~0.25 GB | ~69 Mpx, ~0.55 GB |
+
+Measured on 2026-12-03 (local Docker, Node 20.20.2, Ghostscript 10.00.0, `--max-old-space-size=768`, `RASTERIZE_CONCURRENCY=1`, CMYK, 17 live orders, whole `generateForOrder` per order):
+
+| Orders | Peak memory before -> after | CPU node+gs before -> after |
+| --- | --- | --- |
+| 1200 DPI, poster + engraving (3) | 4.3 GB -> 2.2 GB | -40..43% |
+| 1200 DPI, poster only (1) | 1.7 GB -> 0.62 GB | -49% |
+| 800 DPI, poster + engraving (4) | 2.0-2.1 GB -> 1.05 GB | -47..66% |
+| 800 DPI, poster only (9) | 0.65-1.24 GB -> 0.32-0.60 GB | -73..82% |
+
+Total CPU over the 17 orders: node 1466 s -> 300 s, node+gs 1927 s -> 746 s (-61%). Most of the old CPU went into residual near-white counting (an options object spread per pixel), not into PNG coding. A 1200 DPI order with engraving was OOM-killed under a 3000 MB limit without swap before the change and completes with a 2.26 GB peak after it.
 
 ## Telegram Metrics
 
