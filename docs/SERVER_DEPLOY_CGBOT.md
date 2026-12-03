@@ -23,10 +23,10 @@ RASTERIZE_DPI=800
 RASTERIZE_DPI_HIGH_DETAIL=1200
 PDF_HIGH_DETAIL_SKUS_PATH=config/business-rules/high-detail-skus.json
 
-# Паралельність: 4 незалежних order-worker контейнери, кожен обробляє 1 замовлення
+# Паралельність: 2 незалежних order-worker контейнери (cpus: 1.0 кожен), кожен обробляє 1 замовлення
 # ORDER_QUEUE_CONCURRENCY=1: 1 замовлення на воркер (без внутрішньої конкуренції за GhostScript)
 # RASTERIZE_CONCURRENCY=1: 1 GhostScript процес на воркер
-# Разом: 4 замовлення паралельно, 4 незалежних GhostScript слоти
+# Разом: 2 замовлення паралельно, 2 незалежних GhostScript слоти
 ORDER_QUEUE_CONCURRENCY=1
 RASTERIZE_CONCURRENCY=1
 
@@ -38,7 +38,9 @@ PDF_FINAL_PREFLIGHT_MEASURE_DPI=200
 
 Якщо `PDF_HIGH_DETAIL_SKUS_PATH` відсутній, нечитабельний або порожній — сервіс не стартує (fail-fast).
 
-### Чому 4 воркери замість 1 з high concurrency
+### Чому окремі воркери замість 1 з high concurrency
+
+З грудня 2026 на проді 2 воркери з `cpus: 1.0` замість 4 без ліміту CPU: після зміни растра в пам'яті CPU на замовлення впав приблизно на 61% (`docs/CURRENT_PDF_PIPELINE.md`, Raster Memory and CPU), а мета для хоста: cgbot не більше 2 ядер. Таблиця нижче це давніші заміри до тієї зміни.
 
 Тестування показало що спільний GhostScript семафор у одному процесі при 4+ паралельних замовленнях створює чергу очікування до 6-8 хвилин на preflight фазу. З 4 окремими воркерами (кожен зі своїм семафором) preflight займає 14-18 секунд, а замовлення обробляються ізольовано без взаємного блокування.
 
@@ -58,6 +60,8 @@ PDF_FINAL_PREFLIGHT_MEASURE_DPI=200
 - certificate resolver name is `cf`
 
 ## 3. Production update sequence (verified)
+
+Перший деплой плану ресурсів 2026-12 змінює `postgres` (`command`, `mem_limit`), тому його робити за `docs/RUNBOOK.md` 2.2.0, а не цією послідовністю.
 ```bash
 git fetch --all --prune
 git checkout main
@@ -71,9 +75,9 @@ docker compose -f docker-compose.prod.yml --env-file .env.production stop receiv
 docker compose -f docker-compose.prod.yml --env-file .env.production up -d postgres
 docker compose -f docker-compose.prod.yml --env-file .env.production --profile ops run --rm migrate
 
-# запустити receiver і reaction-worker як раніше, order-worker — з 4 репліками
+# запустити receiver і reaction-worker як раніше, order-worker з 2 репліками
 docker compose -f docker-compose.prod.yml --env-file .env.production up -d --build receiver reaction-worker
-docker compose -f docker-compose.prod.yml --env-file .env.production up -d --build --scale order-worker=4
+docker compose -f docker-compose.prod.yml --env-file .env.production up -d --build --scale order-worker=2
 ```
 
 ### 3.1 Одноразова підготовка хоста (виконати один раз на сервері)
@@ -213,5 +217,5 @@ After the first server test orders, verify:
 - Telegram PDF caption contains `Час опрацювання` and no `DPI` / `Білий (px)` line.
 - For an order with a client comment in KeyCRM, the PDF caption ends with `Коментар клієнта:` and the comment text.
 - `pdf_pipeline_finished.finalPreflightCorrectedPixels` should stay `0` or close to `0` on most orders.
-- З 4 воркерами `gs` процеси не повинні перевищувати 4 одночасно (1 per worker).
-- Перевірити що запущено саме 4 order-worker контейнери: `docker compose ... ps | grep order-worker` має показати `order-worker-1..4`.
+- З 2 воркерами `gs` процеси не повинні перевищувати 2 одночасно (1 per worker).
+- Перевірити що запущено саме 2 order-worker контейнери: `docker compose ... ps | grep order-worker` має показати `order-worker-1..2`.

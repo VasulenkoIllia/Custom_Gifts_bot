@@ -147,8 +147,10 @@ npm run dev
 ```bash
 docker compose -f docker-compose.prod.yml --env-file .env.production up -d postgres
 docker compose -f docker-compose.prod.yml --env-file .env.production --profile ops run --rm migrate
-docker compose -f docker-compose.prod.yml --env-file .env.production up -d --build receiver order-worker reaction-worker
+docker compose -f docker-compose.prod.yml --env-file .env.production up -d --build --scale order-worker=2 receiver order-worker reaction-worker
 ```
+
+Це послідовність для першого запуску. Оновлення живого проду: `docs/RUNBOOK.md` 2.2, а перший деплой плану ресурсів 2026-12 (змінює `postgres`): 2.2.0.
 
 ## Серверні test/ops сценарії
 

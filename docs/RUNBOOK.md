@@ -224,22 +224,44 @@ PGPASSWORD=custom_gifts psql -h 127.0.0.1 -p 5433 -U custom_gifts -d custom_gift
 8. Прогнати міграції:
    - `docker compose -f docker-compose.prod.yml --env-file .env.production --profile ops run --rm migrate`
 9. Підняти прод-сервіси:
-   - `docker compose -f docker-compose.prod.yml --env-file .env.production up -d --build --scale order-worker=4 receiver order-worker reaction-worker`
+   - `docker compose -f docker-compose.prod.yml --env-file .env.production up -d --build --scale order-worker=2 receiver order-worker reaction-worker`
 10. Перевірити стан контейнерів:
    - `docker compose -f docker-compose.prod.yml --env-file .env.production ps`
 11. Перевірити health (через Traefik і зовні):
    - `curl -sk https://127.0.0.1/health -H 'Host: <APP_DOMAIN>'`
    - `curl -fsS https://<APP_DOMAIN>/health`
-12. Перезапуск після наступних оновлень коду (спершу подивитися поточну кількість `order-worker`):
+12. Перезапуск після наступних оновлень коду (спершу подивитися поточну кількість `order-worker`; перший деплой плану ресурсів 2026-12 робити не так, а за 2.2.0):
    - `docker compose -f docker-compose.prod.yml --env-file .env.production ps order-worker`
-   - `docker compose -f docker-compose.prod.yml --env-file .env.production up -d --build --scale order-worker=4 receiver order-worker reaction-worker`
+   - `docker compose -f docker-compose.prod.yml --env-file .env.production up -d --build --scale order-worker=2 receiver order-worker reaction-worker`
 
 Примітки:
-- `--scale order-worker=4` у кроках 9 і 12 обов'язковий: у `docker-compose.prod.yml` кількість реплік не задана, і без прапорця compose лишить один `order-worker`. `4` відповідає проду на 28.11.2026; якщо `ps` показав інше число, підставити його (так само в 4.2.2);
+- `--scale order-worker=2` у кроках 9 і 12 обов'язковий: у `docker-compose.prod.yml` кількість реплік не задана, і без прапорця compose лишить один `order-worker`. `2` воркери з `cpus: 1.0` задані планом ресурсів 2026-12-03 (до нього було `4` без ліміту CPU); якщо `ps` показав інше число, а план не змінювався, з'ясувати чому, перш ніж підставляти його (так само в 4.2.2);
+- ліміти ресурсів і пули БД кожної ролі задані в `docker-compose.prod.yml` і описані в `docs/OPERATIONS.md` 11.1; `DATABASE_POOL_MAX` з `.env.production` діє лише на `migrate`;
+- перестворення або рестарт `postgres` обриває з'єднання, і всі Node-процеси cgbot завершуються з кодом 1 (у пулу `pg` немає обробника `error`), а потім піднімаються через `restart: unless-stopped`. Задача, що була в роботі, повернеться в чергу приблизно через 10 хв (lease `QUEUE_JOB_TIMEOUT_MS` від останнього heartbeat) і втратить одну спробу. Тому `postgres` перестворювати лише з порожньою чергою і в тихий час, порядком із 2.2.0. `up` і `run` без `--no-deps` перестворюють `postgres`, якщо його конфіг у compose змінився;
 - production image already includes `tzdata`, `ghostscript` і compiled `dist/scripts/*`;
 - app services run with `init: true`, що важливо для дочірніх процесів PDF pipeline;
 - operational scripts on the server should be executed from the container through `npm run ...`, not through `tsx src/...`.
 - для `/health` використовуйте `GET`; `curl -I` (HEAD) може давати `404`, бо endpoint обробляється як `GET`.
+
+### 2.2.0 Перший деплой плану ресурсів 2026-12 (одноразово)
+Цей деплой змінює `command` і `mem_limit` у `postgres`, тому кроки 6–12 вище не підходять: будь-який `up` чи `run` без `--no-deps` перестворить `postgres` посеред роботи. Міграцій у цьому деплої немає. Потрібен Docker Compose 2.1 або новіший (`--wait`). Усе з `<APP_DIR>`, `compose` нижче означає `docker compose -f docker-compose.prod.yml --env-file .env.production`.
+
+1. Записати поточний коміт (`git log --oneline -1`), це `<PREV_SHA>` для відкату. Потім `git pull --ff-only` (крок 3).
+2. Тег відкату з образу, який зараз працює у воркерах, і збірка нового образу (контейнери не чіпає):
+   - `docker tag "$(docker inspect -f '{{.Image}}' cgbot-prod-order-worker-1)" custom-gifts-bot:rollback-<YYYYMMDD> && compose build order-worker`
+3. Бекап БД:
+   - `mkdir -p ~/cgbot-backups && compose exec -T postgres pg_dump -U "${POSTGRES_USER:-custom_gifts}" -d "${POSTGRES_DB:-custom_gifts_bot}" -Fc > ~/cgbot-backups/cgbot-<YYYYMMDD>.dump && ls -lh ~/cgbot-backups/`
+4. У тихий час переконатися, що черга порожня:
+   - `compose exec -T postgres psql -U "${POSTGRES_USER:-custom_gifts}" -d "${POSTGRES_DB:-custom_gifts_bot}" -At -c "BEGIN TRANSACTION READ ONLY; SELECT status, count(*) FROM queue_jobs WHERE status IN ('queued', 'running') GROUP BY 1; ROLLBACK;"`
+   - очікування: між `BEGIN` і `ROLLBACK` порожньо.
+5. Вікно приблизно на хвилину: вебхуки KeyCRM у цей час не приймаються.
+   - `compose stop receiver order-worker reaction-worker && compose up -d --no-deps --wait postgres && compose up -d --no-build --no-deps --scale order-worker=2 receiver order-worker reaction-worker && compose ps`
+6. Перевірити: усі контейнери `healthy`, `compose exec -T postgres psql -U "${POSTGRES_USER:-custom_gifts}" -d "${POSTGRES_DB:-custom_gifts_bot}" -Atc "SHOW max_connections"` дає `40`, `/health` ззовні (крок 11).
+
+Відкат (повертає старий compose, образ і 4 воркери; `--scale order-worker=4` з новим compose дав би 4 воркери з `cpus: 1.0`, тобто не стару поведінку):
+- `git checkout <PREV_SHA> -- docker-compose.prod.yml && docker tag custom-gifts-bot:rollback-<YYYYMMDD> custom-gifts-bot:prod && compose stop receiver order-worker reaction-worker && compose up -d --no-deps --wait postgres && compose up -d --no-build --no-deps --scale order-worker=4 receiver order-worker reaction-worker`
+- після відкату робоча копія має змінений `docker-compose.prod.yml`; перед наступним `git pull` повернути його: `git checkout -- docker-compose.prod.yml`;
+- дамп із кроку 3 потрібен лише якщо дані пошкоджені (`pg_restore`); том `postgres` при перестворенні не змінюється.
 
 ### 2.2.1 Якщо після оновлення сервіси падають у restart-loop
 1. Перевірити логи `receiver/order-worker/reaction-worker`.
@@ -471,11 +493,11 @@ cd <APP_DIR> && docker compose -f docker-compose.prod.yml --env-file .env.produc
 ```
 
 ```bash
-cd <APP_DIR> && docker compose -f docker-compose.prod.yml --env-file .env.production up -d --no-build --no-deps --force-recreate --scale order-worker=4 order-worker reaction-worker
+cd <APP_DIR> && docker compose -f docker-compose.prod.yml --env-file .env.production up -d --no-build --no-deps --force-recreate --scale order-worker=2 order-worker reaction-worker
 ```
 
 Примітки:
-- `--scale order-worker=4` обов'язковий: у `docker-compose.prod.yml` кількість реплік не задана, і без прапорця compose лишить один `order-worker`. `4` відповідає проду на 28.11.2026; якщо `ps` показав інше число, підставити його;
+- `--scale order-worker=2` обов'язковий: у `docker-compose.prod.yml` кількість реплік не задана, і без прапорця compose лишить один `order-worker`. Число з плану ресурсів 2026-12-03 (див. примітки до 2.2);
 - `--force-recreate` потрібен, щоб контейнери перечитали `.env.production`;
 - `--no-build` бере вже зібраний образ `custom-gifts-bot:prod`, код не змінюється;
 - `--no-deps` не чіпає `postgres` і `receiver`;
@@ -487,7 +509,7 @@ cd <APP_DIR> && docker compose -f docker-compose.prod.yml --env-file .env.produc
 cd <APP_DIR> && docker compose -f docker-compose.prod.yml --env-file .env.production ps order-worker reaction-worker && docker compose -f docker-compose.prod.yml --env-file .env.production exec -T reaction-worker sh -c 'echo "len=${#KEYCRM_TOKEN}"'
 ```
 
-Очікування: 4 контейнери `order-worker` і 1 `reaction-worker` у стані `running`, `len=` як у кроці 1.
+Очікування: 2 контейнери `order-worker` і 1 `reaction-worker` у стані `running`, `len=` як у кроці 1.
 
 Через кілька хвилин переконатися, що нових `401` немає:
 

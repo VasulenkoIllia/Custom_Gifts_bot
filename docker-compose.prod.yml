@@ -25,6 +25,9 @@ services:
     image: postgres:16-alpine
     container_name: cgbot-prod-postgres
     restart: unless-stopped
+    # Pools below sum to 19 (2 order-worker x 4 + receiver 8 + reaction-worker 3); the rest is headroom for migrate and ops scripts.
+    command: ["postgres", "-c", "max_connections=40"]
+    mem_limit: 384m
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-custom_gifts_bot}
       POSTGRES_USER: ${POSTGRES_USER:-custom_gifts}
@@ -43,8 +46,12 @@ services:
   receiver:
     <<: *app-base
     container_name: cgbot-prod-receiver
+    # Heap cap below mem_limit so V8 collects garbage before the container limit; no memswap_limit, so ops scripts run via exec can spill into swap instead of an OOM kill.
+    command: ["node", "--max-old-space-size=160", "dist/index.js"]
+    mem_limit: 256m
     environment:
       APP_ROLE: receiver
+      DATABASE_POOL_MAX: 8
       HOST: 0.0.0.0
       PORT: 3000
       TZ: ${TZ:-Europe/Kyiv}
@@ -71,19 +78,26 @@ services:
     <<: *app-base
     environment:
       APP_ROLE: order_worker
+      DATABASE_POOL_MAX: 4
       TZ: ${TZ:-Europe/Kyiv}
       DATABASE_URL: ${DATABASE_URL:-postgres://custom_gifts:${POSTGRES_PASSWORD:-change_me}@postgres:5432/custom_gifts_bot}
     volumes:
       - cgbot_prod_output_data:/app/storage/files/materials
       - cgbot_prod_temp_data:/app/storage/temp
+    # Replicas are set on deploy with --scale order-worker=2 (docs/RUNBOOK.md 2.2).
+    # 3000m stays: a 1200 DPI order with engraving peaks at ~2.2 GB (docs/OPERATIONS.md 11.1).
+    cpus: 1.0
     mem_limit: 3000m
     memswap_limit: 3000m
 
   reaction-worker:
     <<: *app-base
     container_name: cgbot-prod-reaction-worker
+    command: ["node", "--max-old-space-size=160", "dist/index.js"]
+    mem_limit: 256m
     environment:
       APP_ROLE: reaction_worker
+      DATABASE_POOL_MAX: 3
       TZ: ${TZ:-Europe/Kyiv}
       DATABASE_URL: ${DATABASE_URL:-postgres://custom_gifts:${POSTGRES_PASSWORD:-change_me}@postgres:5432/custom_gifts_bot}
 

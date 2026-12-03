@@ -238,13 +238,13 @@ PDF-стадія:
 - final white cleanup працює на тій же DPI, що й основна rasterization
 
 Практичне правило (production-validated):
-- запускати `4` окремих `order-worker` контейнери через `--scale order-worker=4`;
+- запускати `2` окремих `order-worker` контейнери через `--scale order-worker=2`, кожен з `cpus: 1.0` (з грудня 2026; до того було `4` без ліміту CPU);
 - кожен воркер: `ORDER_QUEUE_CONCURRENCY=1`, `RASTERIZE_CONCURRENCY=1`;
 - кожен воркер обробляє рівно 1 замовлення зі своїм незалежним GhostScript слотом;
-- сумарно: 4 замовлення паралельно, ~1.5-2 ядра CPU mean, ~120 MB RAM total;
+- сумарно: 2 замовлення паралельно, не більше 2 ядер CPU (ліміт `cpus`); пам'ять дивись `docs/OPERATIONS.md` 11.1;
 - preflight фаза займає 14-18 секунд замість 6-8 хвилин при shared semaphore;
 - типовий час A5 замовлення: 1.5-2.5 хв; A4 або мультифайл: 4-9 хв;
-- пропускна здатність: ~80 замовлень/годину, що перевищує виробничі потреби бутіку в 10-20 разів.
+- пропускна здатність: ~80 замовлень/годину при 4 воркерах (давніший замір, до оптимізації растра); для 2 воркерів її треба переміряти на проді.
 
 ## 13. Вузькі місця
 - Ghostscript і rasterization PDF.
@@ -265,7 +265,7 @@ PDF-стадія:
 Базова надійна схема для цього бізнес-процесу:
 - `1` Node.js/TypeScript receiver service
 - `1` durable queue backend (PostgreSQL)
-- `4` order-worker контейнери (`--scale order-worker=4`), кожен з `ORDER_QUEUE_CONCURRENCY=1`
+- `2` order-worker контейнери (`--scale order-worker=2`, `cpus: 1.0`), кожен з `ORDER_QUEUE_CONCURRENCY=1`
 - `1` reaction-worker контейнер
 - persistent storage для message mapping, idempotency, DLQ, audit trail
 - локальний диск або object storage для артефактів PDF

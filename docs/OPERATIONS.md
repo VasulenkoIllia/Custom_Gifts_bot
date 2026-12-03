@@ -307,7 +307,7 @@ Pipeline забезпечує максимальну якість на всіх 
 Для невеликого production:
 - receiver можна тримати легким
 - PDF worker має бути ізольований
-- поточний validated baseline: `ORDER_QUEUE_CONCURRENCY=2`, `RASTERIZE_CONCURRENCY=2`
+- прод (перевірено 2026-12-03): `ORDER_QUEUE_CONCURRENCY=1`, `RASTERIZE_CONCURRENCY=1` на кожен `order-worker`, паралельність дає кількість воркерів
 - `ORDER_QUEUE_CONCURRENCY=3` не використовувати як default: локальний тест показав гірший latency і вищий Ghostscript contention
 - після серверного переносу повторити stress/live validation саме на серверному CPU/RAM
 
@@ -319,10 +319,19 @@ Pipeline забезпечує максимальну якість на всіх 
 
 ### 11.1 Memory limits і захист від swap
 
-Кожен `order-worker` отримує жорсткий ліміт:
-- `mem_limit: 3000m` — Docker не дозволяє контейнеру зайняти більше
-- `memswap_limit: 3000m` — swap для воркера = 0 (memswap_limit = mem_limit)
-- `--max-old-space-size=768` (в `CMD`) — V8 heap cap; GC стає агресивнішим до досягнення ліміту
+Ліміти ролей у `docker-compose.prod.yml` (план ресурсів 2026-12-03). Мета власника: cgbot не більше ~3 ГБ і 2 ядер у пік. Ліміти її не гарантують: два замовлення 800 DPI одночасно дають ~2,5 ГБ разом з рештою сервісів, два 1200 DPI з гравіюванням ~4,7 ГБ (нічого не забороняє їм іти одночасно), стеля лімітів ~6,9 ГБ. CPU обмежений лише у воркерів (2 x `cpus: 1.0`), `receiver`, `reaction-worker` і `postgres` без ліміту, але беруть мало.
+
+| Сервіс | Репліки | CPU | Пам'ять | Swap | V8 heap | `DATABASE_POOL_MAX` |
+| --- | ---: | --- | --- | --- | --- | ---: |
+| `order-worker` | 2 (`--scale`) | `cpus: 1.0` | `mem_limit: 3000m` | 0 (`memswap_limit = mem_limit`) | 768 (`CMD` у Dockerfile) | 4 |
+| `receiver` | 1 | без ліміту | `mem_limit: 256m` | до 256m | 160 (`command` у compose) | 8 |
+| `reaction-worker` | 1 | без ліміту | `mem_limit: 256m` | до 256m | 160 (`command` у compose) | 3 |
+| `postgres` | 1 | без ліміту | `mem_limit: 384m` | до 384m | | `max_connections=40` |
+
+- Пули в сумі 2 x 4 + 8 + 3 = 19 з'єднань; решта до 40 це запас для `migrate` (бере `DATABASE_POOL_MAX` з `.env.production`) і ops-скриптів через `exec`.
+- `receiver`, `reaction-worker` і `postgres` без `memswap_limit`: Docker тоді дозволяє swap ще на розмір `mem_limit`. Це буфер для ops-скриптів (`exec receiver npm run ...` і healthcheck рахуються в ліміт контейнера) і для бази, щоб замість OOM kill була повільніша робота. Локально 2026-12-03 `exec receiver npm run test:order:trigger` дав пік cgroup 108 MiB на щойно запущеному `receiver` (у спокої 42 MiB).
+- Заміри перед планом (прод, 2026-12-03): `receiver` ~130 MB, `reaction-worker` ~93 MB, `postgres` ~64 MB.
+- `--max-old-space-size` для `order-worker` лишився 768: V8 heap там невеликий, пам'ять займають растри поза heap.
 
 Чому ці числа:
 - Растри живуть поза V8 heap (Buffer, Float32Array), тому `--max-old-space-size` їх не обмежує.
@@ -332,9 +341,9 @@ Pipeline забезпечує максимальну якість на всіх 
 - 3000 МБ дає запас ~0,7 ГБ для 1200 DPI з гравіюванням. Ліміт нижче ~2,5 ГБ для воркера, який може отримати таке замовлення, не підходить.
 
 Що відбувається при OOM:
-- Docker вбиває контейнер; `restart: unless-stopped` піднімає його за кілька секунд
-- Queue lease expiry автоматично повертає задачу у `queued`; інший воркер підхопить її
-- Жодних втрат замовлень: retry вбудований у чергу
+- ядро вбиває `node` у контейнері (з `init: true` це не PID 1, тому `OOMKilled` у `docker inspect` може бути `false`); `restart: unless-stopped` піднімає контейнер за кілька секунд
+- задача повертається у `queued` приблизно через 10 хв: живий воркер продовжує lease heartbeat-ом, тому lease спливає через `QUEUE_JOB_TIMEOUT_MS` після смерті процесу; далі її бере будь-який воркер
+- після `ORDER_QUEUE_MAX_ATTEMPTS` (3) спроб, тобто приблизно через 30 хв, задача йде в DLQ з `QueueLeaseExpiredError`. `failure_kind` береться з попередньої спроби; якщо типізованих помилок не було (як у 40596, 40722, 40743), він порожній, і статус у CRM не змінюється, і замовлення треба обробити вручну або повторити (RUNBOOK 4.2.2). Як поводитися з повторами після смерті процесу, ще не вирішено
 
 Рекомендації по хосту:
 - `vm.swappiness=10` в `/etc/sysctl.conf` — ядро не лізе в swap поки є вільна RAM
