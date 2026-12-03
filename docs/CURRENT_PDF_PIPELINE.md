@@ -88,6 +88,19 @@ Measured on 2026-12-03 (local Docker, Node 20.20.2, Ghostscript 10.00.0, `--max-
 
 Total CPU over the 17 orders: node 1466 s -> 300 s, node+gs 1927 s -> 746 s (-61%). Most of the old CPU went into residual near-white counting (an options object spread per pixel), not into PNG coding. A 1200 DPI order with engraving was OOM-killed under a 3000 MB limit without swap before the change and completes with a 2.26 GB peak after it.
 
+Re-measured on the production host on 2026-12-03 (x86, shared 8 vCPU; one container per run with the `order-worker` limits `--cpus=1 --memory=3000m --memory-swap=3000m`, `--network none`, sources stubbed to local files; old image = code before the change, new image = `2225ed0`). Peak = container `memory.peak`, CPU = container node+gs:
+
+| Order | Materials | DPI | Peak old -> new | CPU old -> new | Wall old -> new |
+| --- | --- | ---: | --- | --- | --- |
+| 40596 | poster A4 + engraving | 1200 | OOM-killed -> 2227 MB | killed after 140 s -> 226 s | -> 226 s |
+| 40792 | poster A5 | 1200 | 1710 -> 619 MB | 85 -> 45 s | 85 -> 45 s |
+| 40789 | poster A4 + engraving | 800 | 2097 -> 1070 MB | 365 -> 125 s | 366 -> 125 s |
+| 40786 | poster A4 + engraving + sticker | 800 | 2073 -> 1034 MB | 438 -> 133 s | 439 -> 133 s |
+| 40790 | poster A4 | 800 | 1245 -> 570 MB | 298 -> 45 s | 299 -> 45 s |
+| 40787 | poster A5 | 800 | 675 -> 315 MB | 169 -> 28 s | 170 -> 28 s |
+
+Peaks match the local measurement within a few percent. CPU on the production host is about 2x the local ARM numbers for both versions; the reduction there is -72% on the five orders that finish on both versions. With `--cpus=1` wall time equals CPU time.
+
 ## Telegram Metrics
 
 The production PDF caption shows only `Час опрацювання: <...>`, the end-to-end order processing time inside the order worker.
