@@ -124,7 +124,22 @@ Measured on 2026-12-04 with the same local harness as the 2026-12-03 table (befo
 | 800 DPI, poster + engraving A5 (40780, 40799) | 1.05 GB -> 0.32-0.34 GB | 48-50 s -> 38-40 s (-19..20%) |
 | Poster only (10 orders) | unchanged | unchanged (within +-6% run noise) |
 
-Total CPU over the 17 orders: node 300 s -> 188 s, node+gs 744 s -> 635 s (-15%). Under `--memory=3000m` without swap, 40596 peaks at 1149 MB (2234 MB before). The peak of an order with engraving is now set by its poster page (A4 at 1200 DPI ~1.1 GB); most of the remaining engraving CPU is Ghostscript (rasterizing and pdfwrite of the A3 page). Not re-measured on the production host.
+Total CPU over the 17 orders: node 300 s -> 188 s, node+gs 744 s -> 635 s (-15%). Under `--memory=3000m` without swap, 40596 peaks at 1149 MB (2234 MB before). The peak of an order with engraving is now set by its poster page (A4 at 1200 DPI ~1.1 GB); most of the remaining engraving CPU is Ghostscript (rasterizing and pdfwrite of the A3 page).
+
+Re-measured on the production host on 2026-12-04 with the harness of the 2026-12-03 host table (one container per run, `--cpus=1 --memory=3000m --memory-swap=3000m`, `--network none`, sources stubbed; old image = `2225ed0`, new image = `468750a`, the zone cut and zlib level 1 together). Outputs of both images were compared on the host: all 14 files identical (Ghostscript render at the order DPI, decoded image streams, recolor/preflight stats, file sizes), all 5 engraving files used the cut (`content_rect_pages` 1, no fallback). With `--cpus=1` wall time equals CPU time:
+
+| Order | Materials | DPI | Peak old -> new | CPU old -> new |
+| --- | --- | ---: | --- | --- |
+| 40596 | poster A4 + engraving | 1200 | 2217 -> 1130 MB | 225 -> 175 s (-22%) |
+| 40722 | poster A5 + engraving | 1200 | 2221 -> 609 MB | 187 -> 132 s (-29%) |
+| 40789 | poster A4 + engraving | 800 | 1075 -> 563 MB | 123 -> 103 s (-16%) |
+| 40786 | poster A4 + engraving + sticker | 800 | 1035 -> 565 MB | 133 -> 114 s (-14%) |
+| 40799 | poster A5 + engraving | 800 | 1049 -> 323 MB | 93 -> 73 s (-22%) |
+| 40792 | poster A5 | 1200 | 606 -> 614 MB | 42 -> 43 s |
+| 40790 | poster A4 | 800 | 577 -> 560 MB | 44 -> 42 s |
+| 40787 | poster A5 | 800 | 316 -> 311 MB | 28 -> 28 s |
+
+Peaks match the local measurement within ~2%. The old image reproduces its 2026-12-03 host run (40596 2227 MB / 226 s then, 2217 MB / 225 s now). Poster-only orders stay within run noise. The first live orders with engraving after the deploy (2026-12-04 15:04 UTC, 800 DPI: 40864 A4 + engraving + sticker in 91 s, 40868 A5 + engraving in 65 s) reached Telegram without `pdf_content_rect_fallback`.
 
 zlib level 1 for the intermediate RGB images (`DEFLATE_LEVEL` in `raster-pdf-image.ts`), measured separately on top of the zone cut with the same 17 orders: all 25 final files identical (render, decoded image streams, stats, even file size, because Ghostscript re-encodes the CMYK output), CPU node 188 s -> 171 s, node+gs 635 s -> 599 s (-6%), lower on 16 of 17 orders. Only the intermediate RGB PDF grows (on a 400 DPI test render 1.5-4x, from 0.1-0.6 MB to 0.4-0.9 MB). With `PDF_COLOR_SPACE=RGB` that intermediate is the output file, so RGB outputs are larger.
 
