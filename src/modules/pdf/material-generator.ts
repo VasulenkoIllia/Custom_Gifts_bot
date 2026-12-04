@@ -6,14 +6,16 @@ import { PDFDocument, rgb } from "pdf-lib";
 import fontkit from "@pdf-lib/fontkit";
 import type { Font, Glyph, GlyphPosition, GlyphRun } from "@pdf-lib/fontkit";
 import QRCode from "qrcode";
-import type { RasterImage } from "./pdf.types";
+import type { PagePlacement, RasterImage, RectPt } from "./pdf.types";
 import { decodeRgbaPngFile } from "./raster-png-decoder";
 import {
   drawImageXObject,
   embedImageXObject,
   embedRgbaRaster,
+  embedRgbaRasterAsPage,
   type FillRows,
 } from "./raster-pdf-image";
+import { decodePageRaster, type PageRaster } from "./raster-region";
 
 // ---------------------------------------------------------------------------
 // Internal fontkit extension – `commands` and `name` are not in the public types
@@ -145,6 +147,8 @@ type RecolorWhiteOptions = {
   hardCleanupDeltaEMax?: number;
   hardCleanupMaxSaturation?: number;
   sanitizeTransparentRgb?: boolean;
+  // Set when `raster` is a cut of the page raster: alpha detection then samples the page grid.
+  pagePlacement?: PagePlacement | null;
 };
 
 type RecolorWhiteStats = {
@@ -212,6 +216,9 @@ type ReplaceWhiteOptions = {
   // When set, runs a second recolor pass on the same rasterized PNGs before rebuilding the PDF.
   // Eliminates one full GhostScript rasterize+rebuild cycle per material.
   secondPass?: SecondPassOptions | null;
+  // Everything the pages draw lies inside this rectangle: only it (plus a filter margin) is
+  // decoded and recolored. Output and stats stay those of the whole page.
+  contentRectPt?: RectPt | null;
 };
 
 type MeasureResidualNearWhiteInPdfInput = {
@@ -735,8 +742,11 @@ function deltaEToPaperWhite(lab: { l: number; a: number; b: number }): number {
 // PNG pixel helpers
 // ---------------------------------------------------------------------------
 
-function detectPremultipliedAlpha(png: RasterImage): boolean {
-  const pixelsCount = png.width * png.height;
+// With `placement` the samples follow the grid of the whole page, so a cut of the page gives the
+// same answer as the page; samples outside the cut are transparent there and skipped.
+function detectPremultipliedAlpha(png: RasterImage, placement?: PagePlacement | null): boolean {
+  const pageWidth = placement?.pageWidth ?? png.width;
+  const pixelsCount = pageWidth * (placement?.pageHeight ?? png.height);
   if (pixelsCount <= 0) return false;
 
   const maxSamples = 25_000;
@@ -745,7 +755,10 @@ function detectPremultipliedAlpha(png: RasterImage): boolean {
   let likelyPremultiplied = 0;
 
   for (let pixelIndex = 0; pixelIndex < pixelsCount; pixelIndex += step) {
-    const dataIndex = pixelIndex * 4;
+    const x = (pixelIndex % pageWidth) - (placement?.x ?? 0);
+    const y = Math.floor(pixelIndex / pageWidth) - (placement?.y ?? 0);
+    if (x < 0 || y < 0 || x >= png.width || y >= png.height) continue;
+    const dataIndex = (y * png.width + x) * 4;
     const alpha = png.data[dataIndex + 3]!;
     if (alpha <= 0 || alpha >= 255) continue;
 
@@ -1173,6 +1186,76 @@ function measureResidualNearWhitePixels(options: {
 // Raster recolor (in-place, synchronous)
 // ---------------------------------------------------------------------------
 
+// Feathering of the photoshop_like mask (dilate, then box blur); null when the mode does not feather.
+function resolveFeatherRadii(
+  mode: unknown,
+  featherPx: unknown,
+): { dilateRadius: number; blurRadius: number } | null {
+  const safeFeatherPx = Number.isFinite(Number(featherPx)) ? Math.max(0, Number(featherPx)) : 0;
+  const isPhotoshopLike = String(mode ?? "").trim().toLowerCase() === "photoshop_like";
+  if (!isPhotoshopLike || safeFeatherPx <= 0.34) return null;
+  return {
+    blurRadius: Math.max(1, Math.round(safeFeatherPx)),
+    dilateRadius: Math.max(1, Math.round(safeFeatherPx * 0.5)),
+  };
+}
+
+// Two pinhole passes read 1 px each; the rest is slack.
+const RECOLOR_REACH_BASE_PX = 6;
+
+// Recoloring only a cut of the page around `rectPt` (the engraving zone) instead of whole pages.
+type ContentCut = {
+  rectPt: RectPt;
+  marginPx: number;
+  pages: number;
+  fallbackPages: number;
+  outsidePixels: number;
+};
+
+// How far from a visible pixel the recolor passes read or write the mask. A raster cut that keeps
+// this margin around every visible pixel recolors exactly like the whole page. Equality needs only
+// a margin wider than the largest dilate radius (the engraving zone tests pin that); dilate + blur
+// keeps every read of the passes inside the cut.
+function recolorReachPx(passes: Array<{ mode: unknown; featherPx: unknown }>): number {
+  let featherReach = 0;
+  for (const pass of passes) {
+    const feather = resolveFeatherRadii(pass.mode, pass.featherPx);
+    if (feather) featherReach = Math.max(featherReach, feather.dilateRadius + feather.blurRadius);
+  }
+  return RECOLOR_REACH_BASE_PX + featherReach;
+}
+
+// A cut is written back as a page image with zeros around it, which equals the sanitized page
+// only without stripSoftMask and with sanitizing on; otherwise whole pages are recolored (null).
+function planContentCut(options: {
+  contentRectPt: RectPt | null | undefined;
+  stripSoftMask: boolean;
+  sanitizeTransparentRgb: boolean;
+  passes: Array<{ mode: unknown; featherPx: unknown }>;
+}): ContentCut | null {
+  const { contentRectPt, stripSoftMask, sanitizeTransparentRgb, passes } = options;
+  if (!contentRectPt || stripSoftMask || !sanitizeTransparentRgb) return null;
+  return { rectPt: contentRectPt, marginPx: recolorReachPx(passes), pages: 0, fallbackPages: 0, outsidePixels: 0 };
+}
+
+function countContentCutPage(cut: ContentCut | null, page: PageRaster): void {
+  if (!cut) return;
+  if (page.placement) cut.pages += 1;
+  if (page.contentRectFallback) cut.fallbackPages += 1;
+  cut.outsidePixels += page.visiblePixelsOutsideContent;
+}
+
+// Present only when the cut was used. A fallback page drew outside the rectangle and was
+// recolored whole, with the memory and CPU of a full page.
+function contentCutStats(cut: ContentCut | null): Record<string, number> {
+  if (!cut) return {};
+  return {
+    content_rect_pages: cut.pages,
+    content_rect_fallback_pages: cut.fallbackPages,
+    content_rect_outside_pixels: cut.outsidePixels,
+  };
+}
+
 function recolorWhiteRasterInPlace(options: RecolorWhiteOptions): RecolorWhiteStats {
   const {
     raster: png,
@@ -1198,9 +1281,8 @@ function recolorWhiteRasterInPlace(options: RecolorWhiteOptions): RecolorWhiteSt
   } = options;
 
   const pixelsCount = png.width * png.height;
-  const premultiplied = detectPremultipliedAlpha(png);
+  const premultiplied = detectPremultipliedAlpha(png, options.pagePlacement);
   const safeMode = String(mode ?? "threshold").trim().toLowerCase();
-  const safeFeatherPx = Number.isFinite(Number(featherPx)) ? Math.max(0, Number(featherPx)) : 0;
   const safeMinAlpha = Number.isFinite(Number(minAlpha))
     ? Math.max(0, Math.min(255, Number(minAlpha)))
     : 1;
@@ -1256,11 +1338,11 @@ function recolorWhiteRasterInPlace(options: RecolorWhiteOptions): RecolorWhiteSt
 
   let filledHolePixels = fillMaskPinholes({ png, mask: selectedMask });
 
-  if (safeMode === "photoshop_like" && safeFeatherPx > 0.34) {
-    const blurRadius = Math.max(1, Math.round(safeFeatherPx));
+  const feather = resolveFeatherRadii(safeMode, featherPx);
+  if (feather) {
+    const { blurRadius, dilateRadius } = feather;
     // Dilate first: expands detected white regions outward to cover anti-aliased
     // edge pixels before blurring for smooth feathering.
-    const dilateRadius = Math.max(1, Math.round(safeFeatherPx * 0.5));
     dilateMaskInPlace(selectedMask, png.width, png.height, dilateRadius);
     blurMaskInPlace(selectedMask, png.width, png.height, blurRadius);
     filledHolePixels += fillMaskPinholes({
@@ -1563,17 +1645,25 @@ function hasSignificantInternalTransparency(options: { png: RasterImage; bbox: B
 
 // Adds the output page for one recolored raster. With stripSoftMask the visible bbox becomes an
 // opaque crop, unless allowSoftMaskFallback keeps the alpha for pages with internal holes.
+// A raster cut (`placement`) is written as the whole page image; it is only used without stripSoftMask.
 async function appendRecoloredPage(options: {
   outDoc: PDFDocument;
   raster: RasterImage;
+  placement: PagePlacement | null;
   pageSize: PageSizePt;
   stripSoftMask: boolean;
   allowSoftMaskFallback: boolean;
 }): Promise<RecoloredPageKind> {
-  const { outDoc, raster, stripSoftMask, allowSoftMaskFallback } = options;
+  const { outDoc, raster, placement, stripSoftMask, allowSoftMaskFallback } = options;
   const { widthPt, heightPt } = options.pageSize;
   const outPage = outDoc.addPage([widthPt, heightPt]);
   const fullPage = { x: 0, y: 0, width: widthPt, height: heightPt };
+
+  if (placement) {
+    if (stripSoftMask) throw new Error("A raster cut cannot be written with stripSoftMask.");
+    drawImageXObject(outPage, await embedRgbaRasterAsPage(outDoc, raster, placement), fullPage);
+    return "full_page";
+  }
 
   if (!stripSoftMask) {
     drawImageXObject(outPage, await embedRgbaRaster(outDoc, raster), fullPage);
@@ -1744,13 +1834,33 @@ async function replaceWhiteInPdfWithOffWhiteInPlace(
     let opaqueCropPages = 0;
     const outDoc = await PDFDocument.create();
 
+    const cut = planContentCut({
+      contentRectPt: options.contentRectPt,
+      stripSoftMask: Boolean(stripSoftMask),
+      sanitizeTransparentRgb: safeSanitizeTransparentRgb,
+      passes: [
+        { mode: safeMode, featherPx: safeFeatherPx },
+        ...(sp ? [{ mode: sp.mode ?? safeMode, featherPx: sp.featherPx ?? 0 }] : []),
+      ],
+    });
+
     // One page at a time: the raster stays in memory from decode through recolor to the PDF
     // image, and one mask buffer serves every pass of the page.
     for (const [pageIndex, pngPath] of pngFiles.entries()) {
-      const raster = await decodeRgbaPngFile(pngPath);
+      const pageSize = pageSizes[pageIndex]!;
+      const pageRaster = await decodePageRaster({
+        pngPath,
+        contentRectPt: cut?.rectPt ?? null,
+        pageHeightPt: pageSize.heightPt,
+        dpi: safeDpi,
+        marginPx: cut?.marginPx ?? 0,
+      });
+      countContentCutPage(cut, pageRaster);
+      const { raster, placement } = pageRaster;
       const maskScratch: MaskScratch = { mask: null };
       const stats = recolorWhiteRasterInPlace({
         raster,
+        pagePlacement: placement,
         maskScratch,
         targetRgb,
         threshold: safeThreshold,
@@ -1780,7 +1890,8 @@ async function replaceWhiteInPdfWithOffWhiteInPlace(
       hardCleanupPassesUsed += stats.hardCleanupPassesUsed;
       hardCleanupCandidatePixels += stats.hardCleanupCandidatePixels;
       hardCleanupReplacedPixels += stats.hardCleanupReplacedPixels;
-      zeroedTransparentPixels += stats.zeroedTransparentPixels;
+      // Pixels outside a cut are sanitized by never being stored; count them like the page pass would.
+      zeroedTransparentPixels += stats.zeroedTransparentPixels + pageRaster.transparentRgbPixelsOutside;
       residualStrictWhitePixels += stats.residualStrictWhitePixels;
       residualAggressiveWhitePixels += stats.residualAggressiveWhitePixels;
       residualStrictLowAlphaWhitePixels += stats.residualStrictLowAlphaWhitePixels;
@@ -1790,6 +1901,7 @@ async function replaceWhiteInPdfWithOffWhiteInPlace(
       if (sp) {
         const sp2Stats = recolorWhiteRasterInPlace({
           raster,
+          pagePlacement: placement,
           maskScratch,
           targetRgb,
           threshold: sp.threshold ?? safeThreshold,
@@ -1822,7 +1934,8 @@ async function replaceWhiteInPdfWithOffWhiteInPlace(
       const pageKind = await appendRecoloredPage({
         outDoc,
         raster,
-        pageSize: pageSizes[pageIndex]!,
+        placement,
+        pageSize,
         stripSoftMask: Boolean(stripSoftMask),
         allowSoftMaskFallback: safeAllowSoftMaskFallback,
       });
@@ -1891,6 +2004,7 @@ async function replaceWhiteInPdfWithOffWhiteInPlace(
       second_pass_residual_aggressive_white_pixels: sp2ResidualAggressive,
       second_pass_residual_strict_low_alpha_white_pixels: sp2ResidualStrictLowAlpha,
       second_pass_residual_aggressive_low_alpha_white_pixels: sp2ResidualAggressiveLowAlpha,
+      ...contentCutStats(cut),
     };
   } catch (error) {
     await fsp.rm(outputPdfPath, { force: true }).catch(() => {});
@@ -2508,6 +2622,13 @@ function resolveEngravingZone(format: unknown): { widthMm: number; heightMm: num
   return ENGRAVING_ZONE_BY_FORMAT.A5!;
 }
 
+// The engraving zone on the A3 sheet: bottom-right corner, in PDF points.
+function resolveEngravingZoneRectPt(format: unknown): RectPt {
+  const zone = resolveEngravingZone(format);
+  const widthPt = mmToPt(zone.widthMm);
+  return { xPt: mmToPt(A3_WIDTH_MM) - widthPt, yPt: 0, widthPt, heightPt: mmToPt(zone.heightMm) };
+}
+
 // ---------------------------------------------------------------------------
 // Material PDF generators
 // ---------------------------------------------------------------------------
@@ -2522,24 +2643,23 @@ async function createEngravingPdf(options: {
 }): Promise<Record<string, unknown>> {
   const { text, format, outPath, fontSet, emojiRuntime, warnings } = options;
   const zone = resolveEngravingZone(format);
+  const zoneRect = resolveEngravingZoneRectPt(format);
   const pdfDoc = await PDFDocument.create();
   const page = pdfDoc.addPage([mmToPt(A3_WIDTH_MM), mmToPt(A3_HEIGHT_MM)]);
-  const pageWidthPt = page.getWidth();
-  const zoneWidthPt = mmToPt(zone.widthMm);
   const paddingMm = getAdaptivePaddingMm(zone.widthMm, zone.heightMm);
   const paddingPt = mmToPt(paddingMm);
-  const zoneOriginXPt = pageWidthPt - zoneWidthPt;
 
+  // Draws only inside the zone: the white recolor relies on it (contentRectPt).
   await drawTextInBox(
     page,
     pdfDoc,
     fontSet,
     text || "",
     {
-      x: zoneOriginXPt + paddingPt,
-      y: paddingPt,
-      width: zoneWidthPt - paddingPt * 2,
-      height: mmToPt(zone.heightMm) - paddingPt * 2,
+      x: zoneRect.xPt + paddingPt,
+      y: zoneRect.yPt + paddingPt,
+      width: zoneRect.widthPt - paddingPt * 2,
+      height: zoneRect.heightPt - paddingPt * 2,
     },
     emojiRuntime,
     warnings,
@@ -2980,6 +3100,7 @@ export async function generateMaterialFiles(
   const applyWhiteRecolor = async (opts: {
     filePath: string;
     stripSoftMask: boolean;
+    contentRectPt?: RectPt | null;
   }): Promise<{ mainStats: Record<string, unknown>; finalStats: Record<string, unknown> | null }> => {
     const secondPassOpts: SecondPassOptions | null = whiteFinalEnforce
       ? {
@@ -3023,6 +3144,7 @@ export async function generateMaterialFiles(
       sanitizeTransparentRgb: safeWhiteSanitizeTransparentRgb,
       allowSoftMaskFallback: opts.stripSoftMask ? true : whiteAllowSoftMaskFallback,
       secondPass: secondPassOpts,
+      contentRectPt: opts.contentRectPt ?? null,
     });
 
     const mainStats: Record<string, unknown> = {
@@ -3166,6 +3288,8 @@ export async function generateMaterialFiles(
           const combined = await applyWhiteRecolor({
             filePath,
             stripSoftMask: false,
+            contentRectPt:
+              material.type === "engraving" ? resolveEngravingZoneRectPt(material.format) : null,
           });
           details.white_recolor = combined.mainStats;
           if (combined.finalStats) {
@@ -3384,4 +3508,7 @@ export const __materialGeneratorTestUtils = {
   blurMaskInPlace,
   dilateMaskInPlace,
   fillMaskPinholes,
+  detectPremultipliedAlpha,
+  replaceWhiteInPdfWithOffWhiteInPlace,
+  resolveEngravingZoneRectPt,
 };

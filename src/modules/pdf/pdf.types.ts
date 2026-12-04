@@ -30,6 +30,15 @@ export type RasterImage = {
   data: Buffer;
 };
 
+// Rectangle in PDF user space: points, origin at the bottom-left corner of the page.
+export type RectPt = { xPt: number; yPt: number; widthPt: number; heightPt: number };
+
+// Rectangle of raster pixels: origin at the top-left corner, as Ghostscript writes rows.
+export type PixelRect = { x: number; y: number; width: number; height: number };
+
+// Where a raster cut from a page raster sits inside it (pixels).
+export type PagePlacement = { pageWidth: number; pageHeight: number; x: number; y: number };
+
 export type GeneratePdfMaterialsInput = {
   orderId: string;
   layoutPlan: LayoutPlan;

@@ -10,11 +10,12 @@ import {
   PDFRef,
   type PDFPage,
 } from "pdf-lib";
-import type { RasterImage } from "../src/modules/pdf/pdf.types";
+import type { PagePlacement, RasterImage } from "../src/modules/pdf/pdf.types";
 import {
   drawImageXObject,
   embedImageXObject,
   embedRgbaRaster,
+  embedRgbaRasterAsPage,
 } from "../src/modules/pdf/raster-pdf-image";
 
 const { PNG } = require("pngjs") as {
@@ -185,4 +186,63 @@ test("embedRgbaRaster rejects a raster whose buffer does not match its size", as
   const doc = await PDFDocument.create();
   const raster = { width: 10, height: 10, data: Buffer.alloc(10 * 9 * 4) };
   await assert.rejects(embedRgbaRaster(doc, raster), /has 360 bytes, expected 400/);
+});
+
+// The page raster a cut came from: the cut's pixels at `placement`, RGBA 0,0,0,0 elsewhere.
+function pageAround(cut: RasterImage, placement: PagePlacement) {
+  const page = { width: placement.pageWidth, height: placement.pageHeight, data: Buffer.alloc(placement.pageWidth * placement.pageHeight * 4) };
+  for (let y = 0; y < cut.height; y += 1) {
+    cut.data.copy(page.data, ((placement.y + y) * page.width + placement.x) * 4, y * cut.width * 4, (y + 1) * cut.width * 4);
+  }
+  return page;
+}
+
+async function embedOnPage(embed: (doc: PDFDocument) => Promise<PDFRef>) {
+  const doc = await PDFDocument.create();
+  const page = doc.addPage([300, 200]);
+  drawImageXObject(page, await embed(doc), { x: 0, y: 0, width: 300, height: 200 });
+  return reloadSingleImage(await doc.save());
+}
+
+test("embedRgbaRasterAsPage writes the same image as embedRgbaRaster of the whole page", async () => {
+  const cases = [
+    { cut: createRaster(700, 90, (x) => (x % 9 === 0 ? 0 : 255)), placement: { pageWidth: 1500, pageHeight: 1200, x: 800, y: 1110 } },
+    { cut: createRaster(150, 40, () => 255), placement: { pageWidth: 1500, pageHeight: 1200, x: 0, y: 0 } },
+    { cut: createRaster(40, 30, (x) => (x === 3 ? 100 : 255)), placement: { pageWidth: 40, pageHeight: 30, x: 0, y: 0 } },
+  ];
+
+  for (const { cut, placement } of cases) {
+    const actual = await embedOnPage((doc) => embedRgbaRasterAsPage(doc, cut, placement));
+    const expected = await embedOnPage((doc) => embedRgbaRaster(doc, pageAround(cut, placement)));
+
+    assert.deepEqual(actual.image.dict, expected.image.dict);
+    assert.ok(actual.image.pixels.equals(expected.image.pixels), "RGB stream differs");
+    assert.ok(actual.image.smask && expected.image.smask, "both need an SMask");
+    assert.deepEqual(actual.image.smask.dict, expected.image.smask.dict);
+    assert.ok(actual.image.smask.pixels.equals(expected.image.smask.pixels), "alpha stream differs");
+    assert.equal(pageContentWithoutImageNames(actual.doc), pageContentWithoutImageNames(expected.doc));
+  }
+});
+
+test("embedRgbaRasterAsPage omits the SMask only for an opaque cut that covers the page", async () => {
+  const cut = createRaster(40, 30, () => 255);
+  const actual = await embedOnPage((doc) => embedRgbaRasterAsPage(doc, cut, { pageWidth: 40, pageHeight: 30, x: 0, y: 0 }));
+  const expected = await embedOnPage((doc) => embedRgbaRaster(doc, cut));
+
+  assert.equal(actual.image.smask, null);
+  assert.equal(expected.image.smask, null);
+  assert.ok(actual.image.pixels.equals(expected.image.pixels));
+});
+
+test("embedRgbaRasterAsPage rejects a cut that does not fit the page or its own size", async () => {
+  const doc = await PDFDocument.create();
+  const cut = createRaster(10, 10, () => 255);
+  await assert.rejects(
+    embedRgbaRasterAsPage(doc, cut, { pageWidth: 20, pageHeight: 20, x: 11, y: 0 }),
+    /lies outside the page/,
+  );
+  await assert.rejects(
+    embedRgbaRasterAsPage(doc, { ...cut, height: 11 }, { pageWidth: 20, pageHeight: 20, x: 0, y: 0 }),
+    /has 400 bytes, expected 440/,
+  );
 });

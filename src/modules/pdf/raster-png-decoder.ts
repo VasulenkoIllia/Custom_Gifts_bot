@@ -3,7 +3,7 @@ import path from "node:path";
 import { Readable, Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createInflate } from "node:zlib";
-import type { RasterImage } from "./pdf.types";
+import type { PixelRect, RasterImage } from "./pdf.types";
 
 // Decodes Ghostscript `pngalpha` output (8-bit RGBA, non-interlaced) straight into one RGBA
 // buffer. Unlike PNG.sync.read it never holds the inflated or unfiltered image as extra
@@ -151,21 +151,31 @@ function unfilterRow(params: {
   }
 }
 
+// Where unfilterRow writes row `rowIndex`: the previous row must sit right before `rowStart`.
+type RowTarget = {
+  rowSlot(rowIndex: number): { buffer: Buffer; rowStart: number };
+  rowDone(rowIndex: number): void;
+};
+
 class PngRowWriter {
   private readonly rowBytes: number;
   private readonly pendingRow: Buffer;
   private pendingLength = 0;
   rowsWritten = 0;
 
-  constructor(private readonly raster: RasterImage) {
-    this.rowBytes = raster.width * BYTES_PER_PIXEL;
+  constructor(
+    width: number,
+    private readonly height: number,
+    private readonly target: RowTarget,
+  ) {
+    this.rowBytes = width * BYTES_PER_PIXEL;
     this.pendingRow = Buffer.allocUnsafe(this.rowBytes + 1);
   }
 
   push(chunk: Buffer): void {
     let offset = 0;
     while (offset < chunk.length) {
-      if (this.rowsWritten >= this.raster.height) {
+      if (this.rowsWritten >= this.height) {
         throw new Error("PNG image data is longer than its declared size.");
       }
 
@@ -175,14 +185,16 @@ class PngRowWriter {
       offset += take;
 
       if (this.pendingLength === this.pendingRow.length) {
+        const slot = this.target.rowSlot(this.rowsWritten);
         unfilterRow({
           filterType: this.pendingRow[0]!,
           filtered: this.pendingRow.subarray(1),
-          out: this.raster.data,
-          rowStart: this.rowsWritten * this.rowBytes,
+          out: slot.buffer,
+          rowStart: slot.rowStart,
           rowBytes: this.rowBytes,
           rowIndex: this.rowsWritten,
         });
+        this.target.rowDone(this.rowsWritten);
         this.rowsWritten += 1;
         this.pendingLength = 0;
       }
@@ -190,9 +202,92 @@ class PngRowWriter {
   }
 }
 
-export async function decodeRgbaPngFile(filePath: string): Promise<RasterImage> {
+// Ghostscript pngalpha fills untouched page areas with this pixel.
+const TRANSPARENT_WHITE_PIXEL = [0xff, 0xff, 0xff, 0x00] as const;
+
+// Keeps the pixels of `rect` and only counts the rest. Rows are unfiltered into a two-row ring,
+// since PNG filters read the previous row.
+class RegionRowTarget implements RowTarget {
+  readonly raster: RasterImage;
+  visiblePixelsOutside = 0;
+  transparentRgbPixelsOutside = 0;
+  private readonly rowBytes: number;
+  private readonly ring: Buffer;
+  private readonly transparentWhiteRow: Buffer;
+  private readonly transparentBlackRow: Buffer;
+
+  constructor(
+    width: number,
+    private readonly rect: PixelRect,
+  ) {
+    this.rowBytes = width * BYTES_PER_PIXEL;
+    this.ring = Buffer.alloc(this.rowBytes * 2);
+    this.transparentWhiteRow = Buffer.alloc(this.rowBytes);
+    for (let index = 0; index < this.rowBytes; index += 1) {
+      this.transparentWhiteRow[index] = TRANSPARENT_WHITE_PIXEL[index % BYTES_PER_PIXEL]!;
+    }
+    this.transparentBlackRow = Buffer.alloc(this.rowBytes);
+    // allocUnsafe is safe here: every row of `rect` is copied in, and a short stream throws.
+    this.raster = {
+      width: rect.width,
+      height: rect.height,
+      data: Buffer.allocUnsafe(rect.width * rect.height * BYTES_PER_PIXEL),
+    };
+  }
+
+  rowSlot(): { buffer: Buffer; rowStart: number } {
+    return { buffer: this.ring, rowStart: this.rowBytes };
+  }
+
+  rowDone(rowIndex: number): void {
+    const row = this.ring.subarray(this.rowBytes);
+    const { rect } = this;
+    if (rowIndex >= rect.y && rowIndex < rect.y + rect.height) {
+      const left = rect.x * BYTES_PER_PIXEL;
+      const right = (rect.x + rect.width) * BYTES_PER_PIXEL;
+      row.copy(this.raster.data, (rowIndex - rect.y) * rect.width * BYTES_PER_PIXEL, left, right);
+      this.countOutside(row.subarray(0, left));
+      this.countOutside(row.subarray(right));
+    } else {
+      this.countOutside(row);
+    }
+    this.ring.copy(this.ring, 0, this.rowBytes);
+  }
+
+  private countOutside(pixels: Buffer): void {
+    const pixelCount = pixels.length / BYTES_PER_PIXEL;
+    // Fast paths for the two transparent fills; byte comparison runs natively.
+    if (pixels.equals(this.transparentWhiteRow.subarray(0, pixels.length))) {
+      this.transparentRgbPixelsOutside += pixelCount;
+      return;
+    }
+    if (pixels.equals(this.transparentBlackRow.subarray(0, pixels.length))) return;
+
+    for (let index = 0; index < pixels.length; index += BYTES_PER_PIXEL) {
+      if (pixels[index + 3] !== 0) {
+        this.visiblePixelsOutside += 1;
+      } else if (pixels[index] !== 0 || pixels[index + 1] !== 0 || pixels[index + 2] !== 0) {
+        this.transparentRgbPixelsOutside += 1;
+      }
+    }
+  }
+}
+
+export type PngRegionDecodeResult = {
+  // Pixels of `rect` only.
+  raster: RasterImage;
+  rect: PixelRect;
+  pageWidth: number;
+  pageHeight: number;
+  // Pixels outside `rect` with alpha > 0.
+  visiblePixelsOutside: number;
+  // Pixels outside `rect` with alpha 0 and RGB not 0,0,0.
+  transparentRgbPixelsOutside: number;
+};
+
+async function readPageFile<T>(filePath: string, decode: (file: Buffer) => Promise<T>): Promise<T> {
   try {
-    return await decodeRgbaPngBytes(await fsp.readFile(filePath));
+    return await decode(await fsp.readFile(filePath));
   } catch (error) {
     // Name the page file: zlib errors alone ("unexpected end of file") do not say which page failed.
     const reason = error instanceof Error ? error.message : String(error);
@@ -202,15 +297,66 @@ export async function decodeRgbaPngFile(filePath: string): Promise<RasterImage> 
   }
 }
 
+export function decodeRgbaPngFile(filePath: string): Promise<RasterImage> {
+  return readPageFile(filePath, decodeRgbaPngBytes);
+}
+
+// Decodes only the pixels of the rectangle that `rectFor` picks for the page size; the rest of the
+// page is unfiltered row by row and counted, never stored. Resolves null when `rectFor` returns null.
+export function decodeRgbaPngFileRegion(
+  filePath: string,
+  rectFor: (width: number, height: number) => PixelRect | null,
+): Promise<PngRegionDecodeResult | null> {
+  return readPageFile(filePath, async (file) => {
+    const layout = readPngLayout(file);
+    const rect = rectFor(layout.width, layout.height);
+    if (!rect) return null;
+    const isWholePixels = [rect.x, rect.y, rect.width, rect.height].every(Number.isInteger);
+    if (
+      !isWholePixels ||
+      rect.width <= 0 ||
+      rect.height <= 0 ||
+      rect.x < 0 ||
+      rect.y < 0 ||
+      rect.x + rect.width > layout.width ||
+      rect.y + rect.height > layout.height
+    ) {
+      throw new Error(
+        `Region ${JSON.stringify(rect)} is outside the ${layout.width}x${layout.height} page raster.`,
+      );
+    }
+
+    const target = new RegionRowTarget(layout.width, rect);
+    await inflateRows(layout, target);
+    return {
+      raster: target.raster,
+      rect,
+      pageWidth: layout.width,
+      pageHeight: layout.height,
+      visiblePixelsOutside: target.visiblePixelsOutside,
+      transparentRgbPixelsOutside: target.transparentRgbPixelsOutside,
+    };
+  });
+}
+
 async function decodeRgbaPngBytes(file: Buffer): Promise<RasterImage> {
   const layout = readPngLayout(file);
+  const rowBytes = layout.width * BYTES_PER_PIXEL;
   // allocUnsafe is safe here: every byte is written by unfilterRow, and a short stream throws below.
   const raster: RasterImage = {
     width: layout.width,
     height: layout.height,
-    data: Buffer.allocUnsafe(layout.width * layout.height * BYTES_PER_PIXEL),
+    data: Buffer.allocUnsafe(rowBytes * layout.height),
   };
-  const writer = new PngRowWriter(raster);
+  await inflateRows(layout, {
+    rowSlot: (rowIndex) => ({ buffer: raster.data, rowStart: rowIndex * rowBytes }),
+    rowDone: () => {},
+  });
+  return raster;
+}
+
+async function inflateRows(layout: PngLayout, target: RowTarget): Promise<void> {
+  const writer = new PngRowWriter(layout.width, layout.height, target);
 
   // A Writable sink, not an async-function stage: on Node 20 a throw inside an async stage
   // reaches the caller as a generic AbortError instead of the real decode error.
@@ -230,9 +376,7 @@ async function decodeRgbaPngBytes(file: Buffer): Promise<RasterImage> {
     rowSink,
   );
 
-  if (writer.rowsWritten !== raster.height) {
-    throw new Error(`PNG image data is truncated: ${writer.rowsWritten} of ${raster.height} rows.`);
+  if (writer.rowsWritten !== layout.height) {
+    throw new Error(`PNG image data is truncated: ${writer.rowsWritten} of ${layout.height} rows.`);
   }
-
-  return raster;
 }

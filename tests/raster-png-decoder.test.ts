@@ -6,7 +6,8 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { deflateSync } from "node:zlib";
 import { PDFDocument, rgb } from "pdf-lib";
-import { decodeRgbaPngFile } from "../src/modules/pdf/raster-png-decoder";
+import { decodeRgbaPngFile, decodeRgbaPngFileRegion } from "../src/modules/pdf/raster-png-decoder";
+import type { PixelRect } from "../src/modules/pdf/pdf.types";
 
 type PngjsImage = { width: number; height: number; data: Buffer };
 
@@ -241,4 +242,93 @@ test("decodeRgbaPngFile keeps the real error when decoding fails mid-stream", as
     },
   });
   await assert.rejects(decodeBuffer(dir, "adler.png", badChecksum), /adler\.png: incorrect data check/);
+});
+
+// Expected result of decodeRgbaPngFileRegion, computed straight from the source pixels.
+function expectedRegion(image: PngjsImage, rect: PixelRect) {
+  const crop = Buffer.alloc(rect.width * rect.height * 4);
+  let visiblePixelsOutside = 0;
+  let transparentRgbPixelsOutside = 0;
+  for (let y = 0; y < image.height; y += 1) {
+    for (let x = 0; x < image.width; x += 1) {
+      const index = (y * image.width + x) * 4;
+      const inside = x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height;
+      if (inside) {
+        image.data.copy(crop, ((y - rect.y) * rect.width + (x - rect.x)) * 4, index, index + 4);
+      } else if (image.data[index + 3] !== 0) {
+        visiblePixelsOutside += 1;
+      } else if (image.data[index] || image.data[index + 1] || image.data[index + 2]) {
+        transparentRgbPixelsOutside += 1;
+      }
+    }
+  }
+  return { crop, visiblePixelsOutside, transparentRgbPixelsOutside };
+}
+
+test("decodeRgbaPngFileRegion keeps the rectangle and counts the rest for every filter type", async (t) => {
+  const dir = await withTempDir(t);
+  const image = createPatternImage(37, 23, 9);
+  const rect = { x: 5, y: 3, width: 20, height: 11 };
+  const expected = expectedRegion(image, rect);
+  assert.ok(expected.visiblePixelsOutside > 0 && expected.transparentRgbPixelsOutside > 0);
+
+  for (const filterType of [-1, 0, 1, 2, 3, 4]) {
+    const filePath = path.join(dir, `region-${filterType}.png`);
+    await fs.writeFile(filePath, PNG.sync.write(image, { filterType }));
+    const sizes: number[][] = [];
+    const region = await decodeRgbaPngFileRegion(filePath, (width, height) => {
+      sizes.push([width, height]);
+      return rect;
+    });
+
+    assert.deepEqual(sizes, [[37, 23]]);
+    assert.ok(region, `no region for filterType ${filterType}`);
+    assert.deepEqual(region.rect, rect);
+    assert.deepEqual([region.pageWidth, region.pageHeight], [37, 23]);
+    assert.deepEqual([region.raster.width, region.raster.height], [20, 11]);
+    assert.ok(region.raster.data.equals(expected.crop), `pixels differ for filterType ${filterType}`);
+    assert.equal(region.visiblePixelsOutside, expected.visiblePixelsOutside);
+    assert.equal(region.transparentRgbPixelsOutside, expected.transparentRgbPixelsOutside);
+  }
+});
+
+test("decodeRgbaPngFileRegion counts Ghostscript-style transparent page areas", async (t) => {
+  const dir = await withTempDir(t);
+  const image = new PNG({ width: 30, height: 12 });
+  for (let pixel = 0; pixel < 30 * 12; pixel += 1) {
+    const isBlackBand = Math.floor(pixel / 30) >= 4 && Math.floor(pixel / 30) < 8;
+    image.data.set(isBlackBand ? [0, 0, 0, 0] : [255, 255, 255, 0], pixel * 4);
+  }
+  image.data.set([10, 20, 30, 200], (1 * 30 + 1) * 4);
+  image.data.set([10, 0, 0, 0], (5 * 30 + 2) * 4);
+  image.data.set([0, 0, 0, 255], (6 * 30 + 15) * 4);
+  const rect = { x: 10, y: 2, width: 10, height: 8 };
+  const expected = expectedRegion(image, rect);
+  const filePath = path.join(dir, "bands.png");
+  await fs.writeFile(filePath, PNG.sync.write(image));
+
+  const region = await decodeRgbaPngFileRegion(filePath, () => rect);
+
+  assert.ok(region);
+  assert.equal(region.visiblePixelsOutside, 1);
+  // White rows outside the rectangle, minus the visible pixel, plus the coloured transparent one.
+  assert.equal(expected.transparentRgbPixelsOutside, 30 * 8 - 10 * 4 - 1 + 1);
+  assert.equal(region.transparentRgbPixelsOutside, expected.transparentRgbPixelsOutside);
+  assert.ok(region.raster.data.equals(expected.crop));
+});
+
+test("decodeRgbaPngFileRegion resolves null without a rectangle and rejects one outside the page", async (t) => {
+  const dir = await withTempDir(t);
+  const filePath = path.join(dir, "page.png");
+  await fs.writeFile(filePath, PNG.sync.write(createPatternImage(16, 16, 5)));
+
+  assert.equal(await decodeRgbaPngFileRegion(filePath, () => null), null);
+  await assert.rejects(
+    decodeRgbaPngFileRegion(filePath, () => ({ x: 10, y: 0, width: 7, height: 4 })),
+    /page\.png: Region .* is outside the 16x16 page raster/,
+  );
+  await assert.rejects(
+    decodeRgbaPngFileRegion(filePath, () => ({ x: 0, y: 0, width: 0, height: 4 })),
+    /outside the 16x16 page raster/,
+  );
 });

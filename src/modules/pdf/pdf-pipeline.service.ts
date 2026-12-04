@@ -345,6 +345,7 @@ export class PdfPipelineService {
       const generationMs = Date.now() - generationStartedAt;
 
       result.rasterize_dpi = effectiveRasterizeDpi;
+      this.logContentRectFallbacks(orderId, result.generated);
 
       if (qrUrlResolution.warnings.length > 0) {
         result.warnings.push(...qrUrlResolution.warnings);
@@ -601,6 +602,25 @@ export class PdfPipelineService {
     }
 
     params.result.generated = nextGenerated;
+  }
+
+  // The engraving page drew outside its zone (for example text that does not fit): it was recolored
+  // as a whole A3 page, with the old memory and CPU cost plus one more PNG decode pass. The PDF
+  // itself is still correct.
+  private logContentRectFallbacks(orderId: string, generated: PdfGeneratedFile[]): void {
+    for (const file of generated) {
+      const whiteRecolor = file.details?.white_recolor;
+      if (!whiteRecolor || typeof whiteRecolor !== "object") continue;
+      const stats = whiteRecolor as Record<string, unknown>;
+      const fallbackPages = Number(stats.content_rect_fallback_pages ?? 0);
+      if (!(fallbackPages > 0)) continue;
+      this.logger.warn("pdf_content_rect_fallback", {
+        orderId,
+        filename: file.filename,
+        fallbackPages,
+        outsidePixels: Number(stats.content_rect_outside_pixels ?? 0),
+      });
+    }
   }
 
   private buildQrPlanCounters(decisions: Map<string, PosterQrDecisionEntry>): Record<string, number> {

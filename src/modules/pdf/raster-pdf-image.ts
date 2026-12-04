@@ -2,7 +2,7 @@ import { Readable, Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createDeflate } from "node:zlib";
 import { degrees, drawImage, type PDFDocument, type PDFPage, type PDFRef } from "pdf-lib";
-import type { RasterImage } from "./pdf.types";
+import type { PagePlacement, RasterImage } from "./pdf.types";
 
 // Embeds raw pixels as PDF image XObjects without a PNG round trip. The objects match what
 // pdf-lib's embedPng builds (DeviceRGB, 8 bpc, FlateDecode, DeviceGray SMask with Decode [0 1]),
@@ -13,8 +13,12 @@ const RGBA_BYTES_PER_PIXEL = 4;
 const ALPHA_OFFSET = 3;
 const OPAQUE_ALPHA = 255;
 const DEFLATE_BATCH_TARGET_BYTES = 4 * 1024 * 1024;
+// Fastest zlib level: with CMYK output Ghostscript re-encodes these images, so only the intermediate
+// PDF grows, while an order takes ~6% less CPU (17 live orders, 2026-12-04). Decoded pixels are the same.
+const DEFLATE_LEVEL = 1;
 
-// Fills `out` with `rowCount` consecutive image rows starting at `firstRow`; must write every byte.
+// Fills `out` with `rowCount` consecutive image rows starting at `firstRow`. `out` arrives
+// zero-filled, so bytes that are 0 in the image may be left untouched.
 export type FillRows = (firstRow: number, rowCount: number, out: Buffer) => void;
 
 type ImageXObjectSource = {
@@ -46,7 +50,7 @@ async function deflateRows(rowCount: number, rowBytes: number, fillRows: FillRow
       callback();
     },
   });
-  await pipeline(Readable.from(batches(), { highWaterMark: 1 }), createDeflate(), collector);
+  await pipeline(Readable.from(batches(), { highWaterMark: 1 }), createDeflate({ level: DEFLATE_LEVEL }), collector);
   return Buffer.concat(compressed);
 }
 
@@ -130,6 +134,76 @@ export function embedRgbaRaster(doc: PDFDocument, raster: RasterImage): Promise<
     height: raster.height,
     fillRgbRows: rgbRowsOf(raster),
     fillAlphaRows: hasNonOpaquePixel(raster) ? alphaRowsOf(raster) : undefined,
+  });
+}
+
+// Rows of the page raster that `raster` was cut from: `fillCutRow` writes one cut row at `outIndex`,
+// everything around the cut stays 0 (the batch arrives zero-filled).
+function pageRowsOf(
+  raster: RasterImage,
+  placement: PagePlacement,
+  outBytesPerPixel: number,
+  fillCutRow: (sourceIndex: number, out: Buffer, outIndex: number) => void,
+): FillRows {
+  return (firstRow, rowCount, out) => {
+    const from = Math.max(firstRow, placement.y);
+    const to = Math.min(firstRow + rowCount, placement.y + raster.height);
+    for (let pageRow = from; pageRow < to; pageRow += 1) {
+      const sourceIndex = (pageRow - placement.y) * raster.width * RGBA_BYTES_PER_PIXEL;
+      const outIndex = ((pageRow - firstRow) * placement.pageWidth + placement.x) * outBytesPerPixel;
+      fillCutRow(sourceIndex, out, outIndex);
+    }
+  };
+}
+
+function rgbCutRow(raster: RasterImage): (sourceIndex: number, out: Buffer, outIndex: number) => void {
+  return (sourceIndex, out, outIndex) => {
+    for (let x = 0; x < raster.width; x += 1) {
+      out[outIndex] = raster.data[sourceIndex]!;
+      out[outIndex + 1] = raster.data[sourceIndex + 1]!;
+      out[outIndex + 2] = raster.data[sourceIndex + 2]!;
+      sourceIndex += RGBA_BYTES_PER_PIXEL;
+      outIndex += RGB_BYTES_PER_PIXEL;
+    }
+  };
+}
+
+function alphaCutRow(raster: RasterImage): (sourceIndex: number, out: Buffer, outIndex: number) => void {
+  return (sourceIndex, out, outIndex) => {
+    for (let x = 0; x < raster.width; x += 1) {
+      out[outIndex + x] = raster.data[sourceIndex + ALPHA_OFFSET]!;
+      sourceIndex += RGBA_BYTES_PER_PIXEL;
+    }
+  };
+}
+
+// Equivalent of embedRgbaRaster for the whole page raster when `raster` was cut from it and every
+// page pixel outside the cut is RGBA 0,0,0,0 (transparent, sanitized). The page-sized image keeps
+// the decoded streams identical to the uncut page, while only the cut is held in memory.
+export function embedRgbaRasterAsPage(
+  doc: PDFDocument,
+  raster: RasterImage,
+  placement: PagePlacement,
+): Promise<PDFRef> {
+  const { pageWidth, pageHeight, x, y } = placement;
+  const expectedBytes = raster.width * raster.height * RGBA_BYTES_PER_PIXEL;
+  if (raster.data.length !== expectedBytes) {
+    return Promise.reject(
+      new Error(`RGBA raster has ${raster.data.length} bytes, expected ${expectedBytes}.`),
+    );
+  }
+  const isWholePixels = [pageWidth, pageHeight, x, y].every(Number.isInteger);
+  if (!isWholePixels || x < 0 || y < 0 || x + raster.width > pageWidth || y + raster.height > pageHeight) {
+    return Promise.reject(new Error(`Raster cut ${JSON.stringify(placement)} lies outside the page.`));
+  }
+
+  const coversPage = raster.width === pageWidth && raster.height === pageHeight;
+  return embedImageXObject(doc, {
+    width: pageWidth,
+    height: pageHeight,
+    fillRgbRows: pageRowsOf(raster, placement, RGB_BYTES_PER_PIXEL, rgbCutRow(raster)),
+    fillAlphaRows:
+      !coversPage || hasNonOpaquePixel(raster) ? pageRowsOf(raster, placement, 1, alphaCutRow(raster)) : undefined,
   });
 }
 

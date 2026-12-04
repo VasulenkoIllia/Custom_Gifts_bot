@@ -1,6 +1,6 @@
 # Current PDF Pipeline
 
-Last updated: 2026-12-03.
+Last updated: 2026-12-04.
 
 This is the current source of truth for how photo/poster PDFs are processed.
 
@@ -65,15 +65,16 @@ Since 2026-12-03 every white replacement pass (main recolor and the finalPreflig
 1. Ghostscript `pngalpha` writes the page PNG (rendering unchanged).
 2. `src/modules/pdf/raster-png-decoder.ts` streams it into a single RGBA buffer (no extra inflated or unfiltered copies). Only 8-bit RGBA non-interlaced input is accepted; anything else fails loudly with the page file name.
 3. Recolor works in place on that buffer. All mask passes of the page share one zeroed `Float32Array`; blur and dilate use row buffers and 16-column blocks; pinhole fill keeps two rows of marks.
-4. The mask is released, then `src/modules/pdf/raster-pdf-image.ts` writes the page as raw FlateDecode image XObjects with native zlib: the same objects pdf-lib `embedPng` built (DeviceRGB 8 bpc, DeviceGray SMask with `Decode [0 1]` only when some alpha is below 255; opaque crop for stripped soft masks).
+4. The mask is released, then `src/modules/pdf/raster-pdf-image.ts` writes the page as raw FlateDecode image XObjects with native zlib (level 1 since 2026-12-04, see below): the same objects pdf-lib `embedPng` built (DeviceRGB 8 bpc, DeviceGray SMask with `Decode [0 1]` only when some alpha is below 255; opaque crop for stripped soft masks).
 
-Pixels and recolor/preflight statistics are identical to the previous implementation: decoded image streams and Ghostscript rasterization at the order DPI matched on 17 live orders and on the `enforce` retry path. Compressed bytes differ (native zlib instead of pako), so the intermediate RGB PDF size changes by a few percent; CMYK output is re-encoded by Ghostscript anyway.
+Pixels and recolor/preflight statistics are identical to the previous implementation: decoded image streams and Ghostscript rasterization at the order DPI matched on 17 live orders and on the `enforce` retry path. Compressed bytes differ (native zlib instead of pako), so the intermediate RGB PDF size changes; CMYK output is re-encoded by Ghostscript anyway.
 
-Memory model: the peak per page is about 8 bytes per pixel (RGBA 4 + Float32 mask 4) on top of the worker baseline. The largest page is the engraving page, which is a full A3 sheet (297x420 mm):
+Memory model: the peak per page is about 8 bytes per pixel (RGBA 4 + Float32 mask 4) on top of the worker baseline. The engraving page is a full A3 sheet (297x420 mm), but since 2026-12-04 only its text zone is held in memory (see Engraving Zone Cut below); a whole A3 page is held only on fallback:
 
 | Page | 800 DPI | 1200 DPI |
 | --- | ---: | ---: |
-| Engraving (A3) | ~124 Mpx, ~1.0 GB | ~278 Mpx, ~2.2 GB |
+| Engraving zone A4 (210x22 mm), cut | ~4.6 Mpx, ~40 MB | ~10.3 Mpx, ~85 MB |
+| Engraving (A3), fallback | ~124 Mpx, ~1.0 GB | ~278 Mpx, ~2.2 GB |
 | Poster A4 | ~62 Mpx, ~0.5 GB | ~139 Mpx, ~1.1 GB |
 | Poster A5 | ~31 Mpx, ~0.25 GB | ~69 Mpx, ~0.55 GB |
 
@@ -100,6 +101,32 @@ Re-measured on the production host on 2026-12-03 (x86, shared 8 vCPU; one contai
 | 40787 | poster A5 | 800 | 675 -> 315 MB | 169 -> 28 s | 170 -> 28 s |
 
 Peaks match the local measurement within a few percent. CPU on the production host is about 2x the local ARM numbers for both versions; the reduction there is -72% on the five orders that finish on both versions. With `--cpus=1` wall time equals CPU time.
+
+### Engraving Zone Cut
+
+Since 2026-12-04 the engraving page is recolored through its text zone (`resolveEngravingZoneRectPt` in `material-generator.ts`: bottom-right corner of the A3 sheet, A4 210x22 mm, A5 148x22 mm). Pixels, image streams and stats stay those of the whole-page recolor:
+
+1. Ghostscript still renders the whole A3 page. A zone-only render or a zone-only image in the PDF shifts anti-aliased edges by up to 1 px (Ghostscript keeps the page matrix in float32 and resamples a smaller image differently), so both were rejected (experiments in `artifacts/diagnostics/engraving-zone-2026-12-03/README.md`).
+2. `src/modules/pdf/raster-region.ts` decodes only the zone plus a margin and counts the pixels outside it while streaming the PNG. The margin is `recolorReachPx`: 6 px plus dilate and blur radius of the widest recolor pass (9 px at the default feather 2). Equality needs only a margin wider than the dilate radius; `tests/engraving-zone-recolor.test.ts` pins that.
+3. If any pixel outside the zone is visible (alpha > 0), for example text that does not fit, the whole page is decoded and recolored as before.
+4. Recolor runs on the cut. Premultiplied-alpha detection samples the grid of the whole page; `zeroed_transparent_pixels` adds the transparent pixels outside the cut that sanitizing would have zeroed.
+5. The page image keeps the full A3 size: rows and columns outside the cut are written as RGBA 0 (`embedRgbaRasterAsPage` in `raster-pdf-image.ts`), so the decoded image XObject and its SMask equal the whole-page path.
+
+The cut applies only without `stripSoftMask` and with transparent RGB sanitizing on (the engraving defaults); otherwise whole pages are used. `white_recolor` stats of engraving files gain `content_rect_pages`, `content_rect_fallback_pages` and `content_rect_outside_pixels`. A fallback logs warn `pdf_content_rect_fallback` (`orderId`, `filename`, `fallbackPages`, `outsidePixels`): the PDF is still correct, only memory and CPU are those of a whole A3 page. Unchanged: Ghostscript rasterization and pdfwrite CMYK conversion of the A3 page, poster and sticker pages, and the finalPreflight `enforceOffWhiteInPdf` retry (it recolors whole pages).
+
+Measured on 2026-12-04 with the same local harness as the 2026-12-03 table (before = `18aa471`, after = this change). All 29 output files match: 17 orders at their DPI plus 40596 and 40722 forced to 800 DPI, compared by Ghostscript render at the order DPI, decoded image streams and recolor/preflight stats. All 9 engraving files used the cut, none fell back.
+
+| Orders | Peak memory before -> after | CPU node+gs before -> after |
+| --- | --- | --- |
+| 1200 DPI, poster + engraving A4 (40596, 40743) | 2.2 GB -> 1.14 GB | 120-128 s -> 97-98 s (-19..23%) |
+| 1200 DPI, poster + engraving A5 (40722) | 2.2 GB -> 0.62 GB | 99 -> 74 s (-25%) |
+| 800 DPI, poster + engraving A4 (40786, 40789) | 1.01-1.05 GB -> 0.58 GB | 66-68 s -> 59 s (-11..13%) |
+| 800 DPI, poster + engraving A5 (40780, 40799) | 1.05 GB -> 0.32-0.34 GB | 48-50 s -> 38-40 s (-19..20%) |
+| Poster only (10 orders) | unchanged | unchanged (within +-6% run noise) |
+
+Total CPU over the 17 orders: node 300 s -> 188 s, node+gs 744 s -> 635 s (-15%). Under `--memory=3000m` without swap, 40596 peaks at 1149 MB (2234 MB before). The peak of an order with engraving is now set by its poster page (A4 at 1200 DPI ~1.1 GB); most of the remaining engraving CPU is Ghostscript (rasterizing and pdfwrite of the A3 page). Not re-measured on the production host.
+
+zlib level 1 for the intermediate RGB images (`DEFLATE_LEVEL` in `raster-pdf-image.ts`), measured separately on top of the zone cut with the same 17 orders: all 25 final files identical (render, decoded image streams, stats, even file size, because Ghostscript re-encodes the CMYK output), CPU node 188 s -> 171 s, node+gs 635 s -> 599 s (-6%), lower on 16 of 17 orders. Only the intermediate RGB PDF grows (on a 400 DPI test render 1.5-4x, from 0.1-0.6 MB to 0.4-0.9 MB). With `PDF_COLOR_SPACE=RGB` that intermediate is the output file, so RGB outputs are larger.
 
 ## Telegram Metrics
 
